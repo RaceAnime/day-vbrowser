@@ -2,5 +2,6 @@
 <paths>
     <cache-path name="share" path="share/" />
     <files-path name="downloads" path="downloads/" />
+    <files-path name="vault" path="vault/" />
     <external-path name="external_files" path="." />
 </paths>

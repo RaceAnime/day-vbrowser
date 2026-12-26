@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayvbrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2004
-        versionName = "2.0.4"
+        versionCode = 3000
+        versionName = "3.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -81,6 +81,7 @@ android {
         jniLibs {
             // Required so OpenVPN 2.x can exec libovpnexec.so directly from nativeLibraryDir on Android 10-16
             useLegacyPackaging = true
+            pickFirsts += "**/libc++_shared.so"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -101,6 +102,22 @@ dependencies {
 
     // Embedded native OpenVPN engine (ics-openvpn 2.x + OpenVPN 3, Apache-2.0 AAR): ZERO external app required!
     implementation("com.fleetvpn:openvpn:1.0.15")
+
+    // FFmpeg Media Studio (16KB-ready arm64-v8a build, LGPL-3.0)
+    implementation("com.mrljdx:ffmpeg-kit-full:6.1.4")
+
+    // Built-in Media3 / ExoPlayer video & audio player
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
+
+    // Biometric unlock for Private Vault
+    implementation("androidx.biometric:biometric:1.1.0")
+
+    // Archive extraction (ZIP / TAR / GZ)
+    implementation("org.apache.commons:commons-compress:1.27.1")
+
+    // QR code generation for LAN Wi-Fi File Share
+    implementation("com.google.zxing:core:3.5.3")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

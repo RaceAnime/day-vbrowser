@@ -18,6 +18,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
@@ -145,6 +147,8 @@ import com.dayvbrowser.app.engine.UpdateChecker
 import com.dayvbrowser.app.engine.WireGuardManager
 import com.dayvbrowser.app.ui.DayPalette
 import com.dayvbrowser.app.ui.DayTheme
+import com.dayvbrowser.app.ui.MediaPlayerDialog
+import com.dayvbrowser.app.ui.PowerToolsSheet
 import com.dayvbrowser.app.ui.VpnHubSheet
 import com.wireguard.android.backend.Tunnel
 import kotlinx.coroutines.Dispatchers
@@ -247,7 +251,7 @@ private fun openDownloadedUri(context: Context, uri: Uri, mime: String) {
     }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val store = BrowserStore(this)
@@ -363,6 +367,9 @@ private fun DayVBrowserRoot(
     var showAddons by remember { mutableStateOf(false) }
     var showShield by remember { mutableStateOf(false) }
     var showVpn by remember { mutableStateOf(false) }
+    var showPowerTools by remember { mutableStateOf(false) }
+    var powerToolsTab by remember { mutableIntStateOf(0) }
+    var playingMedia by remember { mutableStateOf<Pair<String, Uri>?>(null) }
     var showLibrary by remember { mutableStateOf(false) }
     val wgState by WireGuardManager.tunnelState.collectAsState()
     val ovpnState by OpenVpnManager.state.collectAsState()
@@ -839,6 +846,12 @@ private fun DayVBrowserRoot(
                     }
                 }
                 IconButton(onClick = {
+                    powerToolsTab = 0
+                    showPowerTools = true
+                }) {
+                    Icon(Icons.Rounded.Build, "Power Tools", tint = palette.gold)
+                }
+                IconButton(onClick = {
                     DayGeckoEngine.refreshAddons()
                     showAddons = true
                 }) {
@@ -1163,8 +1176,17 @@ private fun DayVBrowserRoot(
                                         DownloadStatus.PAUSED, DownloadStatus.FAILED -> IconButton(onClick = { DownloadEngine.resume(context, d.id, settings) }) {
                                             Icon(Icons.Rounded.PlayArrow, "Resume", tint = palette.gold)
                                         }
-                                        DownloadStatus.COMPLETED -> IconButton(onClick = { d.savedUri?.let { openDownloadedUri(context, it, d.mimeType) } }) {
-                                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, "Open", tint = palette.success)
+                                        DownloadStatus.COMPLETED -> Row {
+                                            if (d.mimeType.startsWith("video/") || d.mimeType.startsWith("audio/") || d.fileName.endsWith(".mp4", true) || d.fileName.endsWith(".mkv", true) || d.fileName.endsWith(".webm", true) || d.fileName.endsWith(".mp3", true) || d.fileName.endsWith(".m4a", true) || d.fileName.endsWith(".ts", true)) {
+                                                IconButton(onClick = {
+                                                    d.savedUri?.let { uri -> playingMedia = d.fileName to uri }
+                                                }) {
+                                                    Icon(Icons.Rounded.PlayArrow, "Play", tint = palette.gold)
+                                                }
+                                            }
+                                            IconButton(onClick = { d.savedUri?.let { openDownloadedUri(context, it, d.mimeType) } }) {
+                                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, "Open", tint = palette.success)
+                                            }
                                         }
                                         else -> {}
                                     }
@@ -1496,6 +1518,29 @@ private fun DayVBrowserRoot(
             onDismiss = { showVpn = false },
             onOpenShield = { showShield = true },
             onNavigateUrl = { url -> navigate(url) }
+        )
+    }
+
+    // === POWER TOOLS (FFMPEG STUDIO + VAULT + WI-FI QR SHARE + ARCHIVE) ===
+    if (showPowerTools) {
+        PowerToolsSheet(
+            palette = palette,
+            initialTab = powerToolsTab,
+            onDismiss = { showPowerTools = false },
+            onPlayMedia = { title, uri ->
+                showPowerTools = false
+                playingMedia = title to uri
+            }
+        )
+    }
+
+    // === BUILT-IN MEDIA3 / EXOPLAYER FULLSCREEN PLAYER ===
+    playingMedia?.let { (title, uri) ->
+        MediaPlayerDialog(
+            title = title,
+            uri = uri,
+            palette = palette,
+            onDismiss = { playingMedia = null }
         )
     }
 

@@ -444,7 +444,15 @@ fun VpnHubSheet(
                             Toast.makeText(context, "WireGuard disconnected", Toast.LENGTH_SHORT).show()
                         }
                     },
-                    onDelete = { WireGuardManager.removeProfile(context, it.id) }
+                    onDelete = { WireGuardManager.removeProfile(context, it.id) },
+                    onNavigateUrl = { url ->
+                        onDismiss()
+                        onNavigateUrl(url)
+                    },
+                    onOpenPreset = { presetName, template ->
+                        wgTemplateInitial = presetName to template
+                        showPasteWgDialog = true
+                    }
                 )
             }
         }
@@ -1029,7 +1037,9 @@ private fun WireGuardTabContent(
     onGenerateTemplate: () -> Unit,
     onConnect: (WireGuardProfile) -> Unit,
     onDisconnect: () -> Unit,
-    onDelete: (WireGuardProfile) -> Unit
+    onDelete: (WireGuardProfile) -> Unit,
+    onNavigateUrl: (String) -> Unit,
+    onOpenPreset: (String, String) -> Unit
 ) {
     val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
 
@@ -1124,7 +1134,7 @@ private fun WireGuardTabContent(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Ready for any WireGuard .conf", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
                     Text(
-                        "Tap New Key to generate a real Curve25519 template inside Day VBrowser, or import a .conf from Proton VPN (free), Mullvad, or your own VPS/router.",
+                        "Tap New Key to generate a real Curve25519 template inside Day VBrowser, or import your own .conf from Proton VPN (Free), Cloudflare WARP, Mullvad, or a VPS/router.",
                         fontSize = 11.sp,
                         color = palette.muted
                     )
@@ -1159,6 +1169,80 @@ private fun WireGuardTabContent(
                             Icon(Icons.Rounded.Delete, "Delete", tint = palette.muted, modifier = Modifier.size(18.dp))
                         }
                     }
+                }
+            }
+        }
+
+        // Official Provider Config Presets & Quick Links (no account keys bundled)
+        Text("Provider Config Templates & Official Portals", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.gold)
+        Text(
+            "Download your personal .conf / .ovpn from any official provider below, then tap Import to connect natively in 1 tap (account keys can't be pre-bundled).",
+            fontSize = 10.5.sp,
+            color = palette.muted
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                    onNavigateUrl("https://account.protonvpn.com/downloads")
+                }
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Proton VPN Free", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.ink)
+                    Text("Unlimited data · NL/JP/US", fontSize = 10.sp, color = palette.success)
+                    Text("Open portal →", fontSize = 10.sp, color = palette.gold, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                    val (_, tmpl) = WireGuardManager.generateStarterTemplate()
+                    val warp = tmpl
+                        .replace("10.66.66.2/32", "172.16.0.2/32")
+                        .replace("vpn.example.com:51820", "engage.cloudflareclient.com:2408")
+                        .replace("REPLACE_WITH_SERVER_PUBLIC_KEY", "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")
+                        .plus("\nMTU = 1280")
+                    onOpenPreset("Cloudflare WARP", warp)
+                }
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Cloudflare WARP", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.ink)
+                    Text("Preset endpoint & MTU 1280", fontSize = 10.sp, color = palette.gold)
+                    Text("Load template →", fontSize = 10.sp, color = palette.gold, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                    onNavigateUrl("https://mullvad.net/en/account/wireguard-config")
+                }
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Mullvad WireGuard", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.ink)
+                    Text("Fast EU/US nodes", fontSize = 10.sp, color = palette.muted)
+                    Text("Open portal →", fontSize = 10.sp, color = palette.gold, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                    onNavigateUrl("https://windscribe.com/getconfig/wireguard")
+                }
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Windscribe Config", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.ink)
+                    Text("WireGuard & OpenVPN", fontSize = 10.sp, color = palette.muted)
+                    Text("Open portal →", fontSize = 10.sp, color = palette.gold, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

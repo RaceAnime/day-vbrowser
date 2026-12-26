@@ -9,3 +9,7 @@
 # Keep embedded OpenVPN engine (ics-openvpn / OpenVPN3) intact
 -keep class de.blinkt.** { *; }
 -dontwarn de.blinkt.**
+
+# Keep FFmpegKit JNI callbacks intact
+-keep class com.arthenica.ffmpegkit.** { *; }
+-dontwarn com.arthenica.ffmpegkit.**
