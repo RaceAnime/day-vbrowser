@@ -114,6 +114,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -1717,23 +1718,24 @@ private fun DayHomeScreen(
             .verticalScroll(rememberScrollState())
     ) {
         Spacer(Modifier.height(28.dp))
-        // Cyber Cyan -> Emerald Shield "V" Emblem (distinct from Day Browser gold crown)
+        // Aesthetic Sovereign Portrait Medallion (Cyan -> Emerald gradient ring)
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(76.dp)
-                .clip(RoundedCornerShape(24.dp))
+                .size(104.dp)
+                .clip(CircleShape)
                 .background(Brush.linearGradient(listOf(palette.gold, palette.goldDeep)))
+                .padding(3.dp)
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
+            Image(
+                painter = painterResource(id = R.drawable.sovereign_avatar),
+                contentDescription = "Great Love Sovereign",
+                contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(58.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(palette.bg)
-            ) {
-                Text("V", fontSize = 32.sp, fontWeight = FontWeight.Black, color = palette.gold)
-            }
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .border(2.dp, palette.bg, CircleShape)
+            )
         }
         Spacer(Modifier.height(12.dp))
         Text("Day VBrowser", fontWeight = FontWeight.ExtraBold, fontSize = 28.sp, color = palette.ink)
