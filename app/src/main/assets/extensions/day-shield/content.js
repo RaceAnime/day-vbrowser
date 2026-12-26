@@ -1,4 +1,4 @@
-// Day Shield content script v1.3.0: cookie hider + thumbnails + fetch/XHR hook + deep pre-play scanner
+// Day Shield content script v1.4.0: cookie hider + thumbnails + blob/data download bridge + deep pre-play scanner
 (function () {
   if (window.__dayShieldLoaded__) {
     // Allow re-injection from Rescan to trigger a fresh scan immediately
@@ -107,7 +107,7 @@
       .replace(/&amp;/g, "&");
   }
 
-  // Inject lightweight page-context fetch/XHR listener to catch dynamic SPA playlists before Play!
+  // Inject lightweight page-context fetch/XHR/blob-download hook to catch dynamic SPA playlists & blob: downloads!
   function injectNetworkHook() {
     try {
       if (document.getElementById("__day_shield_hook__")) return;
@@ -115,11 +115,35 @@
       sc.id = "__day_shield_hook__";
       sc.textContent = `(function(){
         if(window.__dsHooked) return; window.__dsHooked = true;
-        var re = /\\.(m3u8|mpd|mp4|webm|mp3|m4a)(\\?|#|$)|\\/videoplayback/i;
+        var re = /\\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|mp3|m4a|aac|ogg|oga|opus|wav|flac)(\\?|#|$)|\\/videoplayback/i;
         function post(u){
           if(typeof u === 'string' && re.test(u)){
             try{ window.postMessage({__dsMedia: u}, '*'); }catch(e){}
           }
+        }
+        function handleBlobOrData(href, name){
+          try{
+            if(!href || typeof href !== 'string') return false;
+            if(href.indexOf('data:') === 0){
+              if(href.length > 28 * 1024 * 1024) return false;
+              window.postMessage({__dsBlobDownload: {name: name || '', mime: '', dataUrl: href}}, '*');
+              return true;
+            }
+            if(href.indexOf('blob:') === 0){
+              fetch(href).then(function(r){ return r.blob(); }).then(function(b){
+                if(!b || b.size > 20 * 1024 * 1024) return;
+                var fr = new FileReader();
+                fr.onloadend = function(){
+                  if(typeof fr.result === 'string'){
+                    window.postMessage({__dsBlobDownload: {name: name || '', mime: b.type || '', dataUrl: fr.result}}, '*');
+                  }
+                };
+                fr.readAsDataURL(b);
+              }).catch(function(){});
+              return true;
+            }
+          }catch(e){}
+          return false;
         }
         var origFetch = window.fetch;
         if(origFetch){
@@ -133,6 +157,36 @@
           try{ post(typeof u === 'string' ? u : (u && u.toString())); }catch(e){}
           return origOpen.apply(this, arguments);
         };
+        var origAnchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function(){
+          try{
+            var href = this.getAttribute('href') || this.href || '';
+            var dl = this.getAttribute('download') || this.download || '';
+            if(href.indexOf('blob:') === 0 || (href.indexOf('data:') === 0 && dl)){
+              handleBlobOrData(href, dl);
+            }
+          }catch(e){}
+          return origAnchorClick.apply(this, arguments);
+        };
+        document.addEventListener('click', function(ev){
+          try{
+            var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+            if(!a) return;
+            var href = a.getAttribute('href') || a.href || '';
+            var dl = a.getAttribute('download') || a.download || '';
+            if(href.indexOf('blob:') === 0 || (href.indexOf('data:') === 0 && dl)){
+              handleBlobOrData(href, dl);
+            }
+          }catch(e){}
+        }, true);
+        // Hook Hls.js / JWPlayer / Video.js dynamic sources when exposed
+        var origAttachMedia = window.Hls && window.Hls.prototype && window.Hls.prototype.loadSource;
+        if(origAttachMedia){
+          window.Hls.prototype.loadSource = function(src){
+            try{ post(src); }catch(e){}
+            return origAttachMedia.apply(this, arguments);
+          };
+        }
       })();`;
       (document.head || document.documentElement).appendChild(sc);
       sc.remove();
@@ -143,6 +197,14 @@
     try {
       if (ev && ev.data && typeof ev.data.__dsMedia === "string") {
         emitMedia(ev.data.__dsMedia, "", "", -1, "");
+      } else if (ev && ev.data && ev.data.__dsBlobDownload && ev.data.__dsBlobDownload.dataUrl) {
+        const bd = ev.data.__dsBlobDownload;
+        browser.runtime.sendMessage({
+          type: "blob_download",
+          name: bd.name || "",
+          mime: bd.mime || "",
+          dataUrl: bd.dataUrl
+        }).catch(() => {});
       }
     } catch (_) {}
   });
@@ -154,12 +216,32 @@
       const absPoster = poster ? (function () { try { return new URL(poster, location.href).href; } catch (_) { return ""; } })() : "";
       const attrs = [
         el.currentSrc, el.getAttribute("src"), el.getAttribute("data-src"),
-        el.getAttribute("data-video-url"), el.getAttribute("data-mp4"), el.getAttribute("data-hls")
+        el.getAttribute("data-video-url"), el.getAttribute("data-mp4"), el.getAttribute("data-hls"),
+        el.getAttribute("data-file"), el.getAttribute("data-stream")
       ];
       for (const a of attrs) {
         if (a && /^https?:\/\//i.test(a)) {
           emitMedia(a, el.getAttribute("type") || (el.tagName.toLowerCase().includes("audio") ? "audio/*" : "video/*"), "", -1, absPoster);
         }
+      }
+    }
+    // Check embedded player iframes for direct stream URL hints in query params
+    const iframes = document.querySelectorAll("iframe[src]");
+    for (const fr of iframes) {
+      const s = fr.getAttribute("src") || "";
+      if (!s) continue;
+      if (/\.(m3u8|mpd|mp4|webm|mp3)(\?|#|$)/i.test(s)) {
+        try { emitMedia(new URL(s, location.href).href, "", "Embed Video", -1, ""); } catch (_) {}
+      } else {
+        try {
+          const u = new URL(s, location.href);
+          for (const key of ["url", "src", "file", "source", "stream", "video"]) {
+            const val = u.searchParams.get(key);
+            if (val && /^https?:\/\//i.test(val) && /\.(m3u8|mpd|mp4|webm|mp3)/i.test(val)) {
+              emitMedia(val, "", "Embed Stream", -1, "");
+            }
+          }
+        } catch (_) {}
       }
     }
   }
@@ -185,7 +267,7 @@
   }
 
   function scanScripts() {
-    const STREAM_RE = /https?:\\?\/\\?\/[^\s"'<>\\)]+?\.(?:m3u8|mpd|mp4|m4v|webm|mp3|m4a)(?:\?[^\s"'<>\\)]*)?/gi;
+    const STREAM_RE = /https?:\\?\/\\?\/[^\s"'<>\\)]+?\.(?:m3u8|mpd|mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|mp3|m4a|opus|oga)(?:\?[^\s"'<>\\)]*)?/gi;
     const scripts = document.querySelectorAll("script:not([src])");
     for (const sc of scripts) {
       const txt = sc.textContent || "";
@@ -231,7 +313,7 @@
       const entries = performance.getEntriesByType("resource") || [];
       for (const e of entries) {
         const u = e.name || "";
-        if (/\.(m3u8|mpd|mp4|webm|mp3|m4a|ogg|wav|flac)(\?|#|$)/i.test(u) || u.includes("/videoplayback")) {
+        if (/\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|mp3|m4a|ogg|oga|opus|wav|flac)(\?|#|$)/i.test(u) || u.includes("/videoplayback")) {
           emitMedia(u, "", "", e.transferSize > 0 ? e.transferSize : -1, "");
         }
       }

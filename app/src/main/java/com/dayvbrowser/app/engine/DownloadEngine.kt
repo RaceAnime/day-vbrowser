@@ -8,8 +8,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Base64
+import android.webkit.MimeTypeMap
 import com.dayvbrowser.app.data.BrowserSettings
 import com.dayvbrowser.app.data.ProxyType
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,11 +31,14 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.net.URLDecoder
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -64,6 +71,7 @@ data class DownloadTask(
     val audioUrl: String = "",
     val audioMime: String = "",
     val statusNote: String = "",
+    val autoExtractMp3: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val progress: Float
@@ -79,11 +87,98 @@ object DownloadEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = mutableMapOf<String, Job>()
     private val pauseFlags = mutableMapOf<String, AtomicBoolean>()
+    private var appPrefsContext: Context? = null
+    private var initialized = false
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks
 
+    private const val PREFS_NAME = "day_browser_downloads"
+    private const val PREFS_KEY = "tasks_json"
+    private const val MAX_PERSISTED = 80
     private const val UA = "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0"
+
+    fun init(context: Context) {
+        appPrefsContext = context.applicationContext
+        if (initialized) return
+        initialized = true
+        val prefs = appPrefsContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return
+        val raw = prefs.getString(PREFS_KEY, null) ?: return
+        val loaded = runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val rawStatus = runCatching { DownloadStatus.valueOf(o.optString("status")) }
+                    .getOrDefault(DownloadStatus.PAUSED)
+                val restoredStatus = if (rawStatus == DownloadStatus.DOWNLOADING || rawStatus == DownloadStatus.QUEUED) {
+                    DownloadStatus.PAUSED
+                } else rawStatus
+                val uriStr = o.optString("savedUri")
+                DownloadTask(
+                    id = o.optString("id", UUID.randomUUID().toString()),
+                    url = o.optString("url"),
+                    fileName = o.optString("fileName", "download.bin"),
+                    referer = o.optString("referer"),
+                    origin = o.optString("origin"),
+                    cookie = o.optString("cookie"),
+                    mimeType = o.optString("mimeType", "application/octet-stream"),
+                    totalBytes = o.optLong("totalBytes", -1L),
+                    downloadedBytes = o.optLong("downloadedBytes", 0L),
+                    threads = o.optInt("threads", 8).coerceIn(1, 16),
+                    status = restoredStatus,
+                    savedUri = uriStr.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() },
+                    error = if (restoredStatus == DownloadStatus.PAUSED && rawStatus == DownloadStatus.DOWNLOADING) {
+                        "Interrupted — tap resume"
+                    } else o.optString("error"),
+                    isHls = o.optBoolean("isHls", false),
+                    hlsBytes = o.optLong("hlsBytes", 0L),
+                    thumbnailUrl = o.optString("thumbnailUrl"),
+                    audioUrl = o.optString("audioUrl"),
+                    audioMime = o.optString("audioMime"),
+                    autoExtractMp3 = o.optBoolean("autoExtractMp3", false),
+                    createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                )
+            }
+        }.getOrDefault(emptyList())
+        if (loaded.isNotEmpty() && _tasks.value.isEmpty()) {
+            _tasks.value = loaded
+        }
+    }
+
+    private fun persistHistory() {
+        val ctx = appPrefsContext ?: return
+        val snapshot = _tasks.value.take(MAX_PERSISTED)
+        val arr = JSONArray()
+        snapshot.forEach { t ->
+            arr.put(
+                JSONObject()
+                    .put("id", t.id)
+                    .put("url", t.url.take(4096))
+                    .put("fileName", t.fileName)
+                    .put("referer", t.referer.take(1024))
+                    .put("origin", t.origin.take(512))
+                    .put("cookie", t.cookie.take(2048))
+                    .put("mimeType", t.mimeType)
+                    .put("totalBytes", t.totalBytes)
+                    .put("downloadedBytes", t.downloadedBytes)
+                    .put("threads", t.threads)
+                    .put("status", t.status.name)
+                    .put("savedUri", t.savedUri?.toString().orEmpty())
+                    .put("error", t.error.take(256))
+                    .put("isHls", t.isHls)
+                    .put("hlsBytes", t.hlsBytes)
+                    .put("thumbnailUrl", t.thumbnailUrl.take(1024))
+                    .put("audioUrl", t.audioUrl.take(2048))
+                    .put("audioMime", t.audioMime)
+                    .put("autoExtractMp3", t.autoExtractMp3)
+                    .put("createdAt", t.createdAt)
+            )
+        }
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREFS_KEY, arr.toString())
+            .apply()
+    }
 
     fun enqueue(
         context: Context,
@@ -96,9 +191,17 @@ object DownloadEngine {
         cookie: String = "",
         thumbnailUrl: String = "",
         audioUrl: String = "",
-        audioMime: String = ""
+        audioMime: String = "",
+        autoExtractMp3: Boolean = false
     ): String {
-        val cleanName = sanitizeName(suggestedName.ifBlank { guessFileName(url, null) })
+        appPrefsContext = context.applicationContext
+        if (url.startsWith("data:", ignoreCase = true)) {
+            return saveDataUriDownload(context, url, suggestedName, settings)
+        }
+        val cleanName = ensureReasonableExtension(
+            sanitizeName(suggestedName.ifBlank { guessFileName(url, null) }),
+            mimeType
+        )
         val isHls = url.contains(".m3u8", ignoreCase = true) || mimeType.contains("mpegurl", ignoreCase = true)
         val task = DownloadTask(
             url = url,
@@ -111,41 +214,277 @@ object DownloadEngine {
             isHls = isHls,
             thumbnailUrl = thumbnailUrl,
             audioUrl = audioUrl,
-            audioMime = audioMime
+            audioMime = audioMime,
+            autoExtractMp3 = autoExtractMp3
         )
         _tasks.update { listOf(task) + it }
+        persistHistory()
         startTask(context.applicationContext, task.id, settings)
+        return task.id
+    }
+
+    /** Saves a `data:` URI (base64 or URL-encoded) directly to Downloads/DayVBrowser. */
+    fun saveDataUriDownload(
+        context: Context,
+        dataUri: String,
+        suggestedName: String,
+        settings: BrowserSettings
+    ): String {
+        appPrefsContext = context.applicationContext
+        val commaIdx = dataUri.indexOf(',')
+        val meta = if (commaIdx > 5) dataUri.substring(5, commaIdx) else ""
+        val isBase64 = meta.contains(";base64", ignoreCase = true)
+        val mime = meta.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+        val payload = if (commaIdx >= 0) dataUri.substring(commaIdx + 1) else ""
+        val fallbackName = "data_${System.currentTimeMillis() % 100000}${extensionForMime(mime)}"
+        val cleanName = ensureReasonableExtension(sanitizeName(suggestedName.ifBlank { fallbackName }), mime)
+        val task = DownloadTask(
+            url = "data:$mime",
+            fileName = cleanName,
+            mimeType = mime,
+            threads = 1,
+            status = DownloadStatus.DOWNLOADING
+        )
+        _tasks.update { listOf(task) + it }
+        persistHistory()
+
+        jobs[task.id] = scope.launch {
+            runCatching {
+                val bytes = if (isBase64) {
+                    Base64.decode(payload.replace("\\s".toRegex(), ""), Base64.DEFAULT)
+                } else {
+                    URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+                }
+                val saved = saveToDownloads(context.applicationContext, cleanName, mime) { out ->
+                    out.write(bytes)
+                }
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        downloadedBytes = bytes.size.toLong(),
+                        totalBytes = bytes.size.toLong(),
+                        speedBytesPerSec = 0L,
+                        savedUri = saved
+                    )
+                }
+            }.onFailure { err ->
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.FAILED,
+                        error = err.localizedMessage ?: "Invalid data URI"
+                    )
+                }
+            }
+        }
+        return task.id
+    }
+
+    /** Saves a `blob:` file intercepted inside GeckoView via WebExtension FileReader dataUrl. */
+    fun saveBase64Download(
+        context: Context,
+        fileName: String,
+        mime: String,
+        dataUrlOrBase64: String,
+        onSaved: ((String) -> Unit)? = null
+    ): String {
+        appPrefsContext = context.applicationContext
+        val rawMime: String
+        val b64: String
+        if (dataUrlOrBase64.startsWith("data:", ignoreCase = true) && dataUrlOrBase64.contains(',')) {
+            val comma = dataUrlOrBase64.indexOf(',')
+            rawMime = mime.ifBlank {
+                dataUrlOrBase64.substring(5, comma).substringBefore(';').trim().ifBlank { "application/octet-stream" }
+            }
+            b64 = dataUrlOrBase64.substring(comma + 1)
+        } else {
+            rawMime = mime.ifBlank { "application/octet-stream" }
+            b64 = dataUrlOrBase64
+        }
+        val fallbackName = "blob_${System.currentTimeMillis() % 100000}${extensionForMime(rawMime)}"
+        val cleanName = ensureReasonableExtension(sanitizeName(fileName.ifBlank { fallbackName }), rawMime)
+        val task = DownloadTask(
+            url = "blob://$cleanName",
+            fileName = cleanName,
+            mimeType = rawMime,
+            threads = 1,
+            status = DownloadStatus.DOWNLOADING
+        )
+        _tasks.update { listOf(task) + it }
+        persistHistory()
+
+        jobs[task.id] = scope.launch {
+            runCatching {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                val saved = saveToDownloads(context.applicationContext, cleanName, rawMime) { out ->
+                    out.write(bytes)
+                }
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        downloadedBytes = bytes.size.toLong(),
+                        totalBytes = bytes.size.toLong(),
+                        speedBytesPerSec = 0L,
+                        savedUri = saved
+                    )
+                }
+                onSaved?.invoke(cleanName)
+            }.onFailure { err ->
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.FAILED,
+                        error = err.localizedMessage ?: "Blob decode failed"
+                    )
+                }
+            }
+        }
+        return task.id
+    }
+
+    /** Streams an already-authenticated GeckoView WebResponse.body straight into Downloads/DayVBrowser. */
+    fun enqueueFromStream(
+        context: Context,
+        url: String,
+        suggestedName: String,
+        mimeType: String,
+        bodyStream: InputStream,
+        totalBytes: Long,
+        referer: String = "",
+        settings: BrowserSettings
+    ): String {
+        appPrefsContext = context.applicationContext
+        val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+        val cleanName = ensureReasonableExtension(
+            sanitizeName(suggestedName.ifBlank { guessFileName(url, null) }),
+            cleanMime
+        )
+        val task = DownloadTask(
+            url = url,
+            fileName = cleanName,
+            referer = referer,
+            mimeType = cleanMime,
+            totalBytes = totalBytes,
+            threads = 1,
+            status = DownloadStatus.DOWNLOADING,
+            statusNote = "Authenticated stream…"
+        )
+        _tasks.update { listOf(task) + it }
+        persistHistory()
+        val flag = AtomicBoolean(false)
+        pauseFlags[task.id] = flag
+
+        jobs[task.id] = scope.launch {
+            val workDir = File(context.applicationContext.cacheDir, "day_dl/${task.id}").apply { mkdirs() }
+            val tempFile = File(workDir, "stream.bin")
+            try {
+                var done = 0L
+                var lastTime = System.currentTimeMillis()
+                var lastBytes = 0L
+                BufferedInputStream(bodyStream, 64 * 1024).use { ins ->
+                    FileOutputStream(tempFile).use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        while (!flag.get()) {
+                            val n = ins.read(buf)
+                            if (n == -1) break
+                            fos.write(buf, 0, n)
+                            done += n.toLong()
+                            val now = System.currentTimeMillis()
+                            if (now - lastTime >= 350L) {
+                                val spd = ((done - lastBytes) * 1000L) / (now - lastTime).coerceAtLeast(1L)
+                                lastTime = now; lastBytes = done
+                                updateTask(task.id) {
+                                    it.copy(downloadedBytes = done, speedBytesPerSec = spd.coerceAtLeast(0L))
+                                }
+                            }
+                        }
+                    }
+                }
+                if (flag.get()) {
+                    workDir.deleteRecursively()
+                    updateTask(task.id, persist = true) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, statusNote = "") }
+                    return@launch
+                }
+                val finalSize = tempFile.length()
+                val saved = saveToDownloads(context.applicationContext, cleanName, cleanMime) { out ->
+                    FileInputStream(tempFile).use { ins -> ins.copyTo(out, 64 * 1024) }
+                }
+                workDir.deleteRecursively()
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        downloadedBytes = finalSize,
+                        totalBytes = finalSize,
+                        speedBytesPerSec = 0L,
+                        statusNote = "",
+                        savedUri = saved
+                    )
+                }
+            } catch (e: Exception) {
+                workDir.deleteRecursively()
+                // If GeckoView stream failed on an http(s) URL, fall back automatically to HTTP downloader
+                if (!flag.get() && url.startsWith("http")) {
+                    updateTask(task.id, persist = true) { it.copy(statusNote = "Retrying direct…", error = "") }
+                    startTask(context.applicationContext, task.id, settings)
+                } else {
+                    updateTask(task.id, persist = true) {
+                        it.copy(
+                            status = if (flag.get()) DownloadStatus.PAUSED else DownloadStatus.FAILED,
+                            speedBytesPerSec = 0L,
+                            statusNote = "",
+                            error = if (flag.get()) "" else (e.localizedMessage ?: "Stream read failed")
+                        )
+                    }
+                }
+            } finally {
+                runCatching { bodyStream.close() }
+            }
+        }
         return task.id
     }
 
     fun pause(id: String) {
         pauseFlags[id]?.set(true)
         jobs[id]?.cancel()
-        updateTask(id) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+        updateTask(id, persist = true) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, statusNote = "") }
     }
 
     fun resume(context: Context, id: String, settings: BrowserSettings) {
+        appPrefsContext = context.applicationContext
+        val existing = _tasks.value.firstOrNull { it.id == id } ?: return
+        if (!existing.url.startsWith("http")) return
         startTask(context.applicationContext, id, settings)
     }
 
+    fun retryAllFailed(context: Context, settings: BrowserSettings) {
+        appPrefsContext = context.applicationContext
+        val failed = _tasks.value.filter { it.status == DownloadStatus.FAILED && it.url.startsWith("http") }
+        failed.forEach { startTask(context.applicationContext, it.id, settings) }
+    }
+
+    fun clearCompleted() {
+        _tasks.update { list -> list.filterNot { it.status == DownloadStatus.COMPLETED } }
+        persistHistory()
+    }
+
     fun remove(context: Context, id: String) {
+        appPrefsContext = context.applicationContext
         pauseFlags[id]?.set(true)
         jobs[id]?.cancel()
         jobs.remove(id)
         pauseFlags.remove(id)
         File(context.cacheDir, "day_dl/$id").deleteRecursively()
         _tasks.update { list -> list.filterNot { it.id == id } }
+        persistHistory()
     }
 
     private fun startTask(context: Context, id: String, settings: BrowserSettings) {
         val existing = _tasks.value.firstOrNull { it.id == id } ?: return
         if (settings.wifiOnlyDownloads && !isOnWifi(context)) {
-            updateTask(id) { it.copy(status = DownloadStatus.PAUSED, error = "Waiting for Wi-Fi (Wi-Fi-only mode)") }
+            updateTask(id, persist = true) { it.copy(status = DownloadStatus.PAUSED, error = "Waiting for Wi-Fi (Wi-Fi-only mode)") }
             return
         }
         val flag = AtomicBoolean(false)
         pauseFlags[id] = flag
-        updateTask(id) { it.copy(status = DownloadStatus.DOWNLOADING, error = "") }
+        updateTask(id, persist = true) { it.copy(status = DownloadStatus.DOWNLOADING, error = "") }
 
         jobs[id] = scope.launch {
             try {
@@ -156,12 +495,13 @@ object DownloadEngine {
                 }
             } catch (e: Exception) {
                 if (flag.get()) {
-                    updateTask(id) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+                    updateTask(id, persist = true) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, statusNote = "") }
                 } else {
-                    updateTask(id) {
+                    updateTask(id, persist = true) {
                         it.copy(
                             status = DownloadStatus.FAILED,
                             speedBytesPerSec = 0L,
+                            statusNote = "",
                             error = e.localizedMessage ?: "Download error"
                         )
                     }
@@ -272,14 +612,24 @@ object DownloadEngine {
         val isWebm = task.mimeType.contains("webm", true)
         Mp4AudioVideoMuxer.mux(videoFile, audioFile, muxedFile, isWebm = isWebm)
 
-        val finalSize = muxedFile.length()
-        val finalName = sanitizeName(task.fileName.substringBeforeLast('.') + if (isWebm) ".webm" else ".mp4")
-        val finalMime = if (isWebm) "video/webm" else "video/mp4"
+        var readyFile = muxedFile
+        var finalName = sanitizeName(task.fileName.substringBeforeLast('.') + if (isWebm) ".webm" else ".mp4")
+        var finalMime = if (isWebm) "video/webm" else "video/mp4"
+        if (task.autoExtractMp3) {
+            updateTask(task.id) { it.copy(statusNote = "Converting to MP3 with FFmpeg…", speedBytesPerSec = 0L) }
+            val mp3Out = File(workDir, "audio_out.mp3")
+            if (FfmpegStudioEngine.extractAudioMp3(muxedFile, mp3Out)) {
+                readyFile = mp3Out
+                finalName = sanitizeName(task.fileName.substringBeforeLast('.') + ".mp3")
+                finalMime = "audio/mpeg"
+            }
+        }
+        val finalSize = readyFile.length()
         val saved = saveToDownloads(context, finalName, finalMime) { out ->
-            FileInputStream(muxedFile).use { ins -> ins.copyTo(out, 64 * 1024) }
+            FileInputStream(readyFile).use { ins -> ins.copyTo(out, 64 * 1024) }
         }
         workDir.deleteRecursively()
-        updateTask(task.id) {
+        updateTask(task.id, persist = true) {
             it.copy(
                 fileName = finalName,
                 mimeType = finalMime,
@@ -359,26 +709,62 @@ object DownloadEngine {
             jobs.awaitAll()
             if (paused.get()) return@coroutineScope
 
-            val saved = saveToDownloads(context, finalName, finalMime) { out ->
-                val buf = ByteArray(64 * 1024)
-                partFiles.forEach { pf ->
-                    if (pf.exists()) {
-                        FileInputStream(pf).use { ins ->
-                            var n: Int
-                            while (ins.read(buf).also { n = it } != -1) out.write(buf, 0, n)
+            if (task.autoExtractMp3 && !finalName.endsWith(".mp3", true)) {
+                val merged = File(workDir, "merged_multi.bin")
+                FileOutputStream(merged).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    partFiles.forEach { pf ->
+                        if (pf.exists()) FileInputStream(pf).use { ins ->
+                            var n: Int; while (ins.read(buf).also { n = it } != -1) out.write(buf, 0, n)
                         }
                     }
                 }
-            }
-            workDir.deleteRecursively()
-            updateTask(task.id) {
-                it.copy(
-                    status = DownloadStatus.COMPLETED,
-                    downloadedBytes = total,
-                    totalBytes = total,
-                    speedBytesPerSec = 0L,
-                    savedUri = saved
-                )
+                updateTask(task.id) { it.copy(statusNote = "Converting to MP3 with FFmpeg…", speedBytesPerSec = 0L) }
+                val mp3Out = File(workDir, "out.mp3")
+                val ok = FfmpegStudioEngine.extractAudioMp3(merged, mp3Out)
+                val outFile = if (ok) mp3Out else merged
+                val outName = if (ok) sanitizeName(finalName.substringBeforeLast('.') + ".mp3") else finalName
+                val outMime = if (ok) "audio/mpeg" else finalMime
+                val outSize = outFile.length()
+                val saved = saveToDownloads(context, outName, outMime) { out ->
+                    FileInputStream(outFile).use { ins -> ins.copyTo(out, 64 * 1024) }
+                }
+                workDir.deleteRecursively()
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        fileName = outName,
+                        mimeType = outMime,
+                        status = DownloadStatus.COMPLETED,
+                        downloadedBytes = outSize,
+                        totalBytes = outSize,
+                        speedBytesPerSec = 0L,
+                        statusNote = "",
+                        savedUri = saved
+                    )
+                }
+            } else {
+                val saved = saveToDownloads(context, finalName, finalMime) { out ->
+                    val buf = ByteArray(64 * 1024)
+                    partFiles.forEach { pf ->
+                        if (pf.exists()) {
+                            FileInputStream(pf).use { ins ->
+                                var n: Int
+                                while (ins.read(buf).also { n = it } != -1) out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+                workDir.deleteRecursively()
+                updateTask(task.id, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        downloadedBytes = total,
+                        totalBytes = total,
+                        speedBytesPerSec = 0L,
+                        statusNote = "",
+                        savedUri = saved
+                    )
+                }
             }
         } else {
             val single = File(workDir, "single.part")
@@ -392,10 +778,10 @@ object DownloadEngine {
                 conn.disconnect()
                 error("Server returned HTTP $code")
             }
-            val ct = conn.contentType.orEmpty().lowercase()
-            if (ct.contains("text/html")) {
+            val ct = conn.contentType.orEmpty().lowercase(Locale.US)
+            if (ct.contains("text/html") && !isHtmlExpected(finalName, task.url, finalMime)) {
                 conn.disconnect()
-                error("Server returned an HTML page instead of media (expired link or blocked request)")
+                error("Server returned an HTML page instead of file (expired link or login required)")
             }
             val append = code == 206 && already > 0L
             FileOutputStream(single, append).use { fos ->
@@ -412,17 +798,32 @@ object DownloadEngine {
             conn.disconnect()
             if (paused.get()) return@coroutineScope
 
-            val finalSize = single.length()
-            val saved = saveToDownloads(context, finalName, finalMime) { out ->
-                FileInputStream(single).use { ins -> ins.copyTo(out, 64 * 1024) }
+            var outFile = single
+            var outName = finalName
+            var outMime = finalMime
+            if (task.autoExtractMp3 && !finalName.endsWith(".mp3", true)) {
+                updateTask(task.id) { it.copy(statusNote = "Converting to MP3 with FFmpeg…", speedBytesPerSec = 0L) }
+                val mp3Out = File(workDir, "out.mp3")
+                if (FfmpegStudioEngine.extractAudioMp3(single, mp3Out)) {
+                    outFile = mp3Out
+                    outName = sanitizeName(finalName.substringBeforeLast('.') + ".mp3")
+                    outMime = "audio/mpeg"
+                }
+            }
+            val finalSize = outFile.length()
+            val saved = saveToDownloads(context, outName, outMime) { out ->
+                FileInputStream(outFile).use { ins -> ins.copyTo(out, 64 * 1024) }
             }
             workDir.deleteRecursively()
-            updateTask(task.id) {
+            updateTask(task.id, persist = true) {
                 it.copy(
+                    fileName = outName,
+                    mimeType = outMime,
                     status = DownloadStatus.COMPLETED,
                     downloadedBytes = finalSize,
                     totalBytes = finalSize,
                     speedBytesPerSec = 0L,
+                    statusNote = "",
                     savedUri = saved
                 )
             }
@@ -495,7 +896,7 @@ object DownloadEngine {
         val bytesCount = AtomicLong(0L)
         var lastTime = System.currentTimeMillis()
         var lastBytes = 0L
-        val sem = Semaphore(task.threads.coerceIn(2, 8))
+        val sem = Semaphore(task.threads.coerceIn(4, 16))
 
         updateTask(task.id) { it.copy(totalBytes = segments.size.toLong(), downloadedBytes = 0L, hlsBytes = 0L) }
 
@@ -548,14 +949,15 @@ object DownloadEngine {
         if (paused.get()) return@coroutineScope
 
         val ext = if (initFile != null && initFile.exists()) ".mp4" else ".ts"
-        val outMime = if (ext == ".mp4") "video/mp4" else "video/mp2t"
-        val outName = sanitizeName(task.fileName.substringBeforeLast('.') + ext)
+        var outMime = if (ext == ".mp4") "video/mp4" else "video/mp2t"
+        var outName = sanitizeName(task.fileName.substringBeforeLast('.') + ext)
         val totalWritten = bytesCount.get() + (initFile?.takeIf { it.exists() }?.length() ?: 0L)
         if (totalWritten < 1024L) {
             workDir.deleteRecursively()
             error("Downloaded HLS stream was empty ($totalWritten B) — link may require login or expired")
         }
-        val saved = saveToDownloads(context, outName, outMime) { out ->
+        val mergedFile = File(workDir, "merged$ext")
+        FileOutputStream(mergedFile).use { out ->
             val buf = ByteArray(64 * 1024)
             if (initFile != null && initFile.exists()) {
                 FileInputStream(initFile).use { ins ->
@@ -569,19 +971,45 @@ object DownloadEngine {
                         var n: Int
                         while (ins.read(buf).also { n = it } != -1) out.write(buf, 0, n)
                     }
+                    sf.delete()
                 }
             }
         }
+
+        var readyFile = mergedFile
+        if (task.autoExtractMp3) {
+            updateTask(task.id) { it.copy(statusNote = "Converting HLS to MP3…", speedBytesPerSec = 0L) }
+            val mp3Out = File(workDir, "hls_out.mp3")
+            if (FfmpegStudioEngine.extractAudioMp3(mergedFile, mp3Out)) {
+                readyFile = mp3Out
+                outName = sanitizeName(task.fileName.substringBeforeLast('.') + ".mp3")
+                outMime = "audio/mpeg"
+            }
+        } else if (settings.autoRemuxHls && ext == ".ts") {
+            updateTask(task.id) { it.copy(statusNote = "Remuxing HLS → MP4…", speedBytesPerSec = 0L) }
+            val mp4Out = File(workDir, "hls_out.mp4")
+            if (FfmpegStudioEngine.remuxTsToMp4(mergedFile, mp4Out)) {
+                readyFile = mp4Out
+                outName = sanitizeName(task.fileName.substringBeforeLast('.') + ".mp4")
+                outMime = "video/mp4"
+            }
+        }
+
+        val finalOutSize = readyFile.length()
+        val saved = saveToDownloads(context, outName, outMime) { out ->
+            FileInputStream(readyFile).use { ins -> ins.copyTo(out, 64 * 1024) }
+        }
         workDir.deleteRecursively()
-        updateTask(task.id) {
+        updateTask(task.id, persist = true) {
             it.copy(
                 fileName = outName,
                 mimeType = outMime,
                 status = DownloadStatus.COMPLETED,
                 downloadedBytes = segments.size.toLong(),
                 totalBytes = segments.size.toLong(),
-                hlsBytes = totalWritten,
+                hlsBytes = finalOutSize,
                 speedBytesPerSec = 0L,
+                statusNote = "",
                 savedUri = saved
             )
         }
@@ -706,6 +1134,8 @@ object DownloadEngine {
             conn.readTimeout = 25_000
             conn.instanceFollowRedirects = false
             conn.setRequestProperty("User-Agent", UA)
+            conn.setRequestProperty("Accept", "*/*")
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
             if (task.referer.isNotBlank()) conn.setRequestProperty("Referer", task.referer)
             if (task.origin.isNotBlank()) conn.setRequestProperty("Origin", task.origin)
             if (task.cookie.isNotBlank()) conn.setRequestProperty("Cookie", task.cookie)
@@ -785,12 +1215,58 @@ object DownloadEngine {
         }
     }
 
-    private fun guessFileName(url: String, disposition: String?): String {
-        if (!disposition.isNullOrBlank()) {
-            val match = Regex("""filename\*?=(?:UTF-8'')?"?([^";]+)"?""", RegexOption.IGNORE_CASE).find(disposition)
-            val n = match?.groupValues?.get(1)?.trim()
-            if (!n.isNullOrBlank()) return n
+    fun parseContentDispositionFileName(disposition: String?): String? {
+        if (disposition.isNullOrBlank()) return null
+        val rfc5987 = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\s"]+)""", RegexOption.IGNORE_CASE).find(disposition)
+        if (rfc5987 != null) {
+            val decoded = runCatching { URLDecoder.decode(rfc5987.groupValues[1], "UTF-8") }.getOrNull()
+            if (!decoded.isNullOrBlank()) return decoded.trim()
         }
+        val plain = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE).find(disposition)
+        val n = plain?.groupValues?.get(1)?.trim()
+        return n?.takeIf { it.isNotBlank() }
+    }
+
+    private fun isHtmlExpected(fileName: String, url: String, mime: String): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        val u = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        val m = mime.lowercase(Locale.US)
+        return lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml") ||
+            lower.endsWith(".svg") || lower.endsWith(".xml") || lower.endsWith(".txt") ||
+            u.endsWith(".html") || u.endsWith(".htm") || u.endsWith(".xhtml") ||
+            m == "text/html" || m == "application/xhtml+xml"
+    }
+
+    private fun extensionForMime(mime: String): String {
+        val clean = mime.substringBefore(';').trim().lowercase(Locale.US)
+        if (clean.isBlank() || clean == "application/octet-stream") return ".bin"
+        val mapExt = when (clean) {
+            "application/x-openvpn-profile" -> "ovpn"
+            "application/x-wireguard-config" -> "conf"
+            "application/vnd.android.package-archive" -> "apk"
+            "application/json" -> "json"
+            "text/plain" -> "txt"
+            "text/html" -> "html"
+            "image/svg+xml" -> "svg"
+            "application/pdf" -> "pdf"
+            "application/zip" -> "zip"
+            "audio/mpeg" -> "mp3"
+            "audio/mp4" -> "m4a"
+            "video/mp4" -> "mp4"
+            "video/webm" -> "webm"
+            else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(clean)
+        }
+        return if (!mapExt.isNullOrBlank()) ".$mapExt" else ".bin"
+    }
+
+    private fun ensureReasonableExtension(name: String, mime: String): String {
+        if (name.contains('.') && name.substringAfterLast('.').length in 1..6) return name
+        val ext = extensionForMime(mime)
+        return if (ext != ".bin") "$name$ext" else name
+    }
+
+    private fun guessFileName(url: String, disposition: String?): String {
+        parseContentDispositionFileName(disposition)?.let { return it }
         val fromPath = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
         return if (fromPath.isNotBlank() && fromPath.length <= 80) fromPath else "dayvbrowser_${System.currentTimeMillis() % 100000}.bin"
     }
@@ -805,8 +1281,9 @@ object DownloadEngine {
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
-    private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {
+    private fun updateTask(id: String, persist: Boolean = false, transform: (DownloadTask) -> DownloadTask) {
         _tasks.update { list -> list.map { if (it.id == id) transform(it) else it } }
+        if (persist) persistHistory()
     }
 
     fun formatBytes(bytes: Long): String {

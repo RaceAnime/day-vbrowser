@@ -36,6 +36,7 @@ data class BrowserSettings(
     val mediaGrabberEnabled: Boolean = true,
     val downloadThreads: Int = 8,
     val wifiOnlyDownloads: Boolean = false,
+    val autoRemuxHls: Boolean = true,
     val totalBlocked: Long = 0L
 )
 
@@ -132,6 +133,7 @@ class BrowserStore(context: Context) {
         mediaGrabberEnabled = prefs.getBoolean("media_grab", true),
         downloadThreads = prefs.getInt("dl_threads", 8).coerceIn(1, 16),
         wifiOnlyDownloads = prefs.getBoolean("wifi_only", false),
+        autoRemuxHls = prefs.getBoolean("auto_remux_hls", true),
         totalBlocked = prefs.getLong("total_blocked", 0L)
     )
 
@@ -149,6 +151,7 @@ class BrowserStore(context: Context) {
             .putBoolean("media_grab", s.mediaGrabberEnabled)
             .putInt("dl_threads", s.downloadThreads)
             .putBoolean("wifi_only", s.wifiOnlyDownloads)
+            .putBoolean("auto_remux_hls", s.autoRemuxHls)
             .putLong("total_blocked", s.totalBlocked)
             .apply()
     }

@@ -58,8 +58,10 @@ object DayGeckoEngine {
     private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val probedHlsUrls = mutableSetOf<String>()
     private var runtime: GeckoRuntime? = null
+    private var appContext: Context? = null
     private var shieldPort: WebExtension.Port? = null
     private var currentSettings: BrowserSettings = BrowserSettings()
+    var onBlobDownloaded: ((String) -> Unit)? = null
 
     private val _mediaList = MutableStateFlow<List<GrabbedMedia>>(emptyList())
     val mediaList: StateFlow<List<GrabbedMedia>> = _mediaList
@@ -94,6 +96,7 @@ object DayGeckoEngine {
         settings: BrowserSettings,
         onBlockedIncrement: () -> Unit
     ): GeckoRuntime {
+        appContext = context.applicationContext
         currentSettings = settings
         onTotalBlockedInc = onBlockedIncrement
         runtime?.let { return it }
@@ -247,6 +250,17 @@ object DayGeckoEngine {
             "blocked" -> {
                 _blockedSessionCount.update { it + 1L }
                 mainHandler.post { onTotalBlockedInc?.invoke() }
+            }
+            "blob_download" -> {
+                val ctx = appContext ?: return
+                val dataUrl = json.optString("dataUrl")
+                if (dataUrl.isNotBlank()) {
+                    val name = json.optString("name")
+                    val mime = json.optString("mime")
+                    DownloadEngine.saveBase64Download(ctx, name, mime, dataUrl) { savedName ->
+                        mainHandler.post { onBlobDownloaded?.invoke(savedName) }
+                    }
+                }
             }
             "page_thumb" -> {
                 val pg = json.optString("page")

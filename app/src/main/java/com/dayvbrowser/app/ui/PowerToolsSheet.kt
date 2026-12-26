@@ -54,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -94,11 +95,12 @@ import java.util.Locale
 fun PowerToolsSheet(
     palette: DayPalette,
     initialTab: Int = 0,
+    initialUri: Uri? = null,
     onDismiss: () -> Unit,
     onPlayMedia: (String, Uri) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var tab by remember { mutableIntStateOf(initialTab) } // 0=FFmpeg Studio, 1=Vault, 2=Wi-Fi Share, 3=Archive
+    var tab by remember(initialTab, initialUri) { mutableIntStateOf(initialTab) } // 0=FFmpeg Studio, 1=Vault, 2=Wi-Fi Share, 3=Archive
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -144,7 +146,7 @@ fun PowerToolsSheet(
             }
 
             when (tab) {
-                0 -> FfmpegStudioTab(palette = palette, onPlayMedia = onPlayMedia)
+                0 -> FfmpegStudioTab(palette = palette, initialUri = initialUri, onPlayMedia = onPlayMedia)
                 1 -> VaultTab(palette = palette, onPlayMedia = onPlayMedia)
                 2 -> LanShareTab(palette = palette)
                 3 -> ArchiveExtractorTab(palette = palette)
@@ -156,14 +158,15 @@ fun PowerToolsSheet(
 @Composable
 private fun FfmpegStudioTab(
     palette: DayPalette,
+    initialUri: Uri? = null,
     onPlayMedia: (String, Uri) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var pickedUri by remember { mutableStateOf<Uri?>(null) }
-    var pickedName by remember { mutableStateOf("") }
-    var probeInfo by remember { mutableStateOf("") }
+    var pickedUri by remember(initialUri) { mutableStateOf(initialUri) }
+    var pickedName by remember(initialUri) { mutableStateOf("") }
+    var probeInfo by remember(initialUri) { mutableStateOf("") }
     var selectedOp by remember { mutableStateOf(StudioOperation.EXTRACT_MP3) }
     var startSecText by remember { mutableStateOf("0") }
     var endSecText by remember { mutableStateOf("10") }
@@ -172,6 +175,17 @@ private fun FfmpegStudioTab(
     var running by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
     var lastResult by remember { mutableStateOf<StudioResult?>(null) }
+
+    LaunchedEffect(initialUri) {
+        if (initialUri != null) {
+            pickedUri = initialUri
+            pickedName = FfmpegStudioEngine.queryDisplayName(context, initialUri)
+            probeInfo = "Inspecting media…"
+            FfmpegStudioEngine.probeMedia(context, initialUri)
+                .onSuccess { probeInfo = it }
+                .onFailure { probeInfo = "Ready (no probe details)" }
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult

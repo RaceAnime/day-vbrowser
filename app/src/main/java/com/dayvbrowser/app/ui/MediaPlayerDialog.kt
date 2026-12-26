@@ -44,7 +44,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 
 @OptIn(UnstableApi::class)
@@ -53,13 +55,23 @@ fun MediaPlayerDialog(
     title: String,
     uri: Uri,
     palette: DayPalette,
+    headers: Map<String, String> = emptyMap(),
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     var speed by remember { mutableFloatStateOf(1.0f) }
 
-    val exoPlayer = remember(uri) {
-        ExoPlayer.Builder(context).build().apply {
+    val exoPlayer = remember(uri, headers) {
+        val isHttp = uri.scheme?.lowercase() in listOf("http", "https")
+        val builder = ExoPlayer.Builder(context)
+        if (isHttp && headers.isNotEmpty()) {
+            val dsFactory = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setUserAgent("Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0")
+                .setDefaultRequestProperties(headers)
+            builder.setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+        }
+        builder.build().apply {
             setMediaItem(MediaItem.fromUri(uri))
             prepare()
             playWhenReady = true

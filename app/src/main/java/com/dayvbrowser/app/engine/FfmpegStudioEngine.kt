@@ -65,6 +65,89 @@ object FfmpegStudioEngine {
         }
     }
 
+    /** Fast local file remux (.ts/.mkv/.webm → .mp4) used automatically by DownloadEngine after HLS merge. */
+    suspend fun remuxTsToMp4(inputFile: File, outputFile: File): Boolean = withContext(Dispatchers.IO) {
+        if (!inputFile.exists() || inputFile.length() == 0L) return@withContext false
+        runCatching { outputFile.delete() }
+        val copyArgs = arrayOf(
+            "-y", "-i", inputFile.absolutePath,
+            "-c", "copy", "-bsf:a", "aac_adtstoasc",
+            "-movflags", "+faststart",
+            outputFile.absolutePath
+        )
+        var session = FFmpegKit.executeWithArguments(copyArgs)
+        if (!ReturnCode.isSuccess(session.returnCode) || !outputFile.exists() || outputFile.length() == 0L) {
+            runCatching { outputFile.delete() }
+            // Retry without bitstream filter in case audio is MP3/AC3/Opus
+            val plainCopyArgs = arrayOf(
+                "-y", "-i", inputFile.absolutePath,
+                "-c", "copy", "-movflags", "+faststart",
+                outputFile.absolutePath
+            )
+            session = FFmpegKit.executeWithArguments(plainCopyArgs)
+        }
+        if (!ReturnCode.isSuccess(session.returnCode) || !outputFile.exists() || outputFile.length() == 0L) {
+            runCatching { outputFile.delete() }
+            val fallbackArgs = arrayOf(
+                "-y", "-i", inputFile.absolutePath,
+                "-c:v", "mpeg4", "-q:v", "4",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                outputFile.absolutePath
+            )
+            session = FFmpegKit.executeWithArguments(fallbackArgs)
+        }
+        ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0L
+    }
+
+    /** Fast local audio extraction to MP3 used by Media Grabber "MP3" button. */
+    suspend fun extractAudioMp3(inputFile: File, outputFile: File): Boolean = withContext(Dispatchers.IO) {
+        if (!inputFile.exists() || inputFile.length() == 0L) return@withContext false
+        runCatching { outputFile.delete() }
+        val args = arrayOf(
+            "-y", "-i", inputFile.absolutePath,
+            "-vn", "-acodec", "libmp3lame", "-q:a", "2",
+            outputFile.absolutePath
+        )
+        val session = FFmpegKit.executeWithArguments(args)
+        ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0L
+    }
+
+    fun isMediaFile(name: String, mime: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        val m = mime.lowercase(Locale.US)
+        return m.startsWith("video/") || m.startsWith("audio/") ||
+            lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mkv") ||
+            lower.endsWith(".webm") || lower.endsWith(".mov") || lower.endsWith(".avi") ||
+            lower.endsWith(".flv") || lower.endsWith(".ts") || lower.endsWith(".3gp") ||
+            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".aac") ||
+            lower.endsWith(".ogg") || lower.endsWith(".opus") || lower.endsWith(".wav") ||
+            lower.endsWith(".flac")
+    }
+
+    fun isVideoFile(name: String, mime: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        val m = mime.lowercase(Locale.US)
+        return m.startsWith("video/") ||
+            lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mkv") ||
+            lower.endsWith(".webm") || lower.endsWith(".mov") || lower.endsWith(".avi") ||
+            lower.endsWith(".flv") || lower.endsWith(".ts") || lower.endsWith(".3gp")
+    }
+
+    fun isRemuxableVideo(name: String, mime: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        val m = mime.lowercase(Locale.US)
+        return lower.endsWith(".ts") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
+            lower.endsWith(".flv") || lower.endsWith(".avi") || lower.endsWith(".mov") ||
+            m == "video/mp2t" || m == "video/x-matroska" || m == "video/webm" || m == "video/x-flv"
+    }
+
+    fun isArchiveFile(name: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        return lower.endsWith(".zip") || lower.endsWith(".tar") ||
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") || lower.endsWith(".gz")
+    }
+
     suspend fun runOperation(
         context: Context,
         inputUri: Uri,

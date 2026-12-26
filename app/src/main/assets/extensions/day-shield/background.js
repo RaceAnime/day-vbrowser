@@ -1,4 +1,4 @@
-// Day Shield & Deep Media Grabber v1.3.0 — Per-tab isolation + thumbnails + Rescan
+// Day Shield & Deep Media Grabber v1.4.0 — Per-tab isolation + thumbnails + Rescan + Blob download bridge
 // Made with love by Great Love Sovereign
 
 let port = null;
@@ -49,7 +49,7 @@ const BLOCKED_HOSTS = [
   "coinhive.com", "coin-hive.com", "crypto-loot.com", "jsecoin.com", "minero.cc"
 ];
 
-const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|mp3|m4a|aac|ogg|oga|wav|flac|m3u8|mpd)(\?|#|$)/i;
+const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|mp3|m4a|aac|ogg|oga|opus|wav|flac|m3u8|mpd)(\?|#|$)/i;
 const PLAYLIST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
 const JUNK_EXT_RE = /\.(ts|m4s|m4f|cmfv|cmfa|key|vtt|srt|ass|ssa|png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|json)(\?|#|$)/i;
 const SEGMENT_PATH_RE = /\/(seg|segment|chunk|frag|fragment|media-\d+|video\d+\.ts|audio\d+\.ts)[-_]?\d*/i;
@@ -266,12 +266,16 @@ browser.tabs.onRemoved.addListener((tabId) => {
   tabMeta.delete(tabId);
 });
 
-// Capture Referer/Origin/Cookie for real media URLs so HLS & protected CDNs download full video
+// Capture Referer/Origin/Cookie for media & XHR/tokenized CDN requests so protected streams download cleanly
 browser.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (!config.mediaGrabberEnabled || !details.requestHeaders) return;
     const url = details.url || "";
-    if (!MEDIA_EXT_RE.test(url) && !url.includes("/videoplayback") && !PLAYLIST_RE.test(url)) return;
+    const dtype = details.type || "";
+    const interesting =
+      dtype === "media" || dtype === "xmlhttprequest" || dtype === "object" || dtype === "other" ||
+      MEDIA_EXT_RE.test(url) || url.includes("/videoplayback") || PLAYLIST_RE.test(url);
+    if (!interesting) return;
     let referer = "", origin = "", cookie = "";
     for (const h of details.requestHeaders) {
       const n = (h.name || "").toLowerCase();
@@ -279,7 +283,8 @@ browser.webRequest.onBeforeSendHeaders.addListener(
       else if (n === "origin") origin = h.value || "";
       else if (n === "cookie") cookie = h.value || "";
     }
-    if (reqHeadersCache.size > 300) reqHeadersCache.clear();
+    if (!referer && !origin && !cookie) return;
+    if (reqHeadersCache.size > 400) reqHeadersCache.clear();
     const norm = normalizeStreamUrl(url);
     reqHeadersCache.set(url, { referer, origin, cookie });
     reqHeadersCache.set(norm, { referer, origin, cookie });
@@ -347,6 +352,9 @@ browser.webRequest.onHeadersReceived.addListener(
       ctype === "application/vnd.apple.mpegurl" ||
       ctype === "application/x-mpegurl" ||
       ctype === "application/dash+xml" ||
+      ctype === "audio/opus" ||
+      ctype === "video/x-flv" ||
+      ctype === "video/quicktime" ||
       (ctype.startsWith("video/") && ctype !== "video/mp2t" && ctype !== "video/iso.segment") ||
       (ctype.startsWith("audio/") && ctype !== "audio/mp2t" && ctype !== "audio/iso.segment") ||
       ((ctype === "application/octet-stream" || ctype === "binary/octet-stream") &&
@@ -376,6 +384,15 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (msg.thumb && msg.page) {
       safePost({ type: "page_thumb", page: msg.page, title: msg.title || "", thumb: msg.thumb });
     }
+    return;
+  }
+  if (msg.type === "blob_download" && msg.dataUrl) {
+    safePost({
+      type: "blob_download",
+      name: msg.name || "",
+      mime: msg.mime || "",
+      dataUrl: msg.dataUrl
+    });
     return;
   }
   if (msg.type === "dom_media") {

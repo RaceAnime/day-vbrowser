@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayvbrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3000
-        versionName = "3.0.0"
+        versionCode = 3100
+        versionName = "3.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -106,8 +106,9 @@ dependencies {
     // FFmpeg Media Studio (16KB-ready arm64-v8a build, LGPL-3.0)
     implementation("com.mrljdx:ffmpeg-kit-full:6.1.4")
 
-    // Built-in Media3 / ExoPlayer video & audio player
+    // Built-in Media3 / ExoPlayer video & audio player (+ HLS .m3u8 live streaming)
     implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
 
     // Biometric unlock for Private Vault
