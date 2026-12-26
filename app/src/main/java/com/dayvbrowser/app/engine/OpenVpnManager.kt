@@ -238,6 +238,7 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
                 // promotes itself to foreground automatically upon LEVEL_CONNECTED.
                 val startIntent = vp.getStartServiceIntent(appCtx, "DayVBrowser", true)
                 appCtx.startService(startIntent)
+                Unit
             }.onFailure { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() } ?: "Failed to start OpenVPN engine"
                 _lastError.value = msg
