@@ -6,9 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
-import de.blinkt.openvpn.OpenVpnApi
+import de.blinkt.openvpn.VpnProfile
+import de.blinkt.openvpn.core.ConfigParser
 import de.blinkt.openvpn.core.ConnectionStatus
 import de.blinkt.openvpn.core.OpenVPNService
+import de.blinkt.openvpn.core.ProfileManager
 import de.blinkt.openvpn.core.VpnStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -215,16 +217,27 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
             }
             val result = runCatching {
                 val sanitized = sanitizeOvpnConfig(configText)
-                val bypass = emptyList<String>()
-                OpenVpnApi.startVpn(
-                    appCtx,
-                    sanitized,
-                    displayName,
-                    username.ifBlank { null },
-                    password.ifBlank { null },
-                    bypass,
-                    _useOpenVpn3.value
-                )
+                val cp = ConfigParser()
+                cp.parseConfig(java.io.StringReader(sanitized))
+                val vp = cp.convertProfile()
+                vp.mName = displayName
+                val checkRes = vp.checkProfile(appCtx, _useOpenVpn3.value)
+                if (checkRes != de.blinkt.openvpn.R.string.no_error_found) {
+                    error(appCtx.getString(checkRes))
+                }
+                vp.mProfileCreator = appCtx.packageName
+                if (username.isNotBlank()) vp.mUsername = username
+                if (password.isNotBlank()) vp.mPassword = password
+                VpnProfile.mDoUseOpenVPN3 = _useOpenVpn3.value
+                ProfileManager.setTemporaryProfile(appCtx, vp)
+
+                // CRITICAL FIX for Android 8-16: FleetVPN's OpenVPNService.showNotification() skips
+                // startForeground() until LEVEL_CONNECTED. Calling startForegroundService() triggers
+                // ForegroundServiceDidNotStartInTimeException after 5s. Using startService() while
+                // our app is in the foreground lets OpenVPN connect cleanly, and OpenVPNService
+                // promotes itself to foreground automatically upon LEVEL_CONNECTED.
+                val startIntent = vp.getStartServiceIntent(appCtx, "DayVBrowser", true)
+                appCtx.startService(startIntent)
             }.onFailure { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() } ?: "Failed to start OpenVPN engine"
                 _lastError.value = msg

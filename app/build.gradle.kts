@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayvbrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2000
-        versionName = "2.0.0"
+        versionCode = 2001
+        versionName = "2.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
