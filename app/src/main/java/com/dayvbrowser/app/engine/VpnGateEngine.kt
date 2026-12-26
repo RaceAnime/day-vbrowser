@@ -1,19 +1,11 @@
 package com.dayvbrowser.app.engine
 
-import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.util.Base64
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -34,6 +26,7 @@ data class VpnGateServer(
 ) {
     val speedMbps: Double get() = speedBps / 1_000_000.0
     val flagEmoji: String get() = VpnGateEngine.countryFlag(countryShort)
+    val displayTitle: String get() = "$countryLong (${if (pingMs >= 9999) "—" else "${pingMs}ms"})"
     val uptimeLabel: String
         get() {
             val mins = uptimeMs / 60_000L
@@ -46,6 +39,11 @@ data class VpnGateServer(
                 else -> "new"
             }
         }
+
+    fun decodeOvpn(): String {
+        val raw = String(Base64.decode(ovpnBase64, Base64.DEFAULT), Charsets.UTF_8)
+        return OpenVpnManager.sanitizeOvpnConfig(raw)
+    }
 }
 
 enum class VpnGateSort(val label: String) {
@@ -54,16 +52,10 @@ enum class VpnGateSort(val label: String) {
     COUNTRY("Country")
 }
 
-sealed class OvpnLaunchResult {
-    data class Launched(val appName: String, val savedFile: String) : OvpnLaunchResult()
-    data class NeedsOpenVpnApp(val savedFile: String) : OvpnLaunchResult()
-    data class Failed(val error: String) : OvpnLaunchResult()
-}
-
 object VpnGateEngine {
-    const val DEFAULT_API_URL = "https://www.vpngate.net/api/iphone/"
-    const val OPENVPN_FDROID_URL = "https://f-droid.org/packages/de.blinkt.openvpn/"
-    const val OPENVPN_PLAY_URL = "https://play.google.com/store/apps/details?id=de.blinkt.openvpn"
+    // Live hourly GitHub mirror works even on networks/ISPs that block vpngate.net directly!
+    const val GITHUB_MIRROR_URL = "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv"
+    const val DEFAULT_API_URL = GITHUB_MIRROR_URL
 
     private const val PREFS_NAME = "day_browser_vpn"
     private const val KEY_MIRROR_URL = "vpngate_mirror_url"
@@ -71,6 +63,7 @@ object VpnGateEngine {
     private const val KEY_CACHE_TIME = "vpngate_cache_time"
 
     private val FALLBACK_URLS = listOf(
+        GITHUB_MIRROR_URL,
         "https://www.vpngate.net/api/iphone/",
         "https://vpngate.net/api/iphone/"
     )
@@ -86,6 +79,24 @@ object VpnGateEngine {
     }
 
     fun loadCacheTime(context: Context): Long = prefs(context).getLong(KEY_CACHE_TIME, 0L)
+
+    /**
+     * Loads cached live servers; if empty (first launch!), automatically loads
+     * the bundled starter seed list from assets/vpngate_seed.csv so 1-tap connect
+     * works immediately without requiring manual imports or external apps.
+     */
+    fun loadServersOrSeed(context: Context): List<VpnGateServer> {
+        val cached = loadCachedServers(context)
+        if (cached.isNotEmpty()) return cached
+        val seeded = runCatching {
+            val raw = context.assets.open("vpngate_seed.csv").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parseCsv(raw)
+        }.getOrDefault(emptyList())
+        if (seeded.isNotEmpty()) {
+            saveCachedServers(context, seeded, markFresh = false)
+        }
+        return seeded
+    }
 
     fun loadCachedServers(context: Context): List<VpnGateServer> {
         val raw = prefs(context).getString(KEY_CACHE_JSON, null) ?: return emptyList()
@@ -112,7 +123,7 @@ object VpnGateEngine {
         }.getOrDefault(emptyList())
     }
 
-    private fun saveCachedServers(context: Context, servers: List<VpnGateServer>) {
+    private fun saveCachedServers(context: Context, servers: List<VpnGateServer>, markFresh: Boolean = true) {
         val arr = JSONArray()
         servers.take(120).forEach { s ->
             arr.put(
@@ -132,10 +143,9 @@ object VpnGateEngine {
                     .put("ovpnBase64", s.ovpnBase64)
             )
         }
-        prefs(context).edit()
-            .putString(KEY_CACHE_JSON, arr.toString())
-            .putLong(KEY_CACHE_TIME, System.currentTimeMillis())
-            .apply()
+        val ed = prefs(context).edit().putString(KEY_CACHE_JSON, arr.toString())
+        if (markFresh) ed.putLong(KEY_CACHE_TIME, System.currentTimeMillis())
+        ed.apply()
     }
 
     suspend fun fetchServers(context: Context, mirrorUrl: String): Result<List<VpnGateServer>> =
@@ -147,7 +157,7 @@ object VpnGateEngine {
                 FALLBACK_URLS.forEach { if (it !in this) add(it) }
             }
 
-            var lastErr: String = "Unable to reach VPNGate"
+            var lastErr = "Unable to reach VPNGate mirrors"
             for (endpoint in candidates) {
                 if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
                     lastErr = "Mirror URL must start with http:// or https://"
@@ -158,7 +168,7 @@ object VpnGateEngine {
                         connectTimeout = 10_000
                         readTimeout = 15_000
                         instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 DayVBrowser/1.0")
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 DayVBrowser/2.0")
                     }
                     try {
                         val code = conn.responseCode
@@ -173,16 +183,14 @@ object VpnGateEngine {
                 }
                 if (attempt.isSuccess) {
                     val list = attempt.getOrThrow()
-                    saveCachedServers(context, list)
+                    saveCachedServers(context, list, markFresh = true)
                     return@withContext Result.success(list)
                 } else {
                     lastErr = attempt.exceptionOrNull()?.message ?: "Request failed"
                 }
             }
             Result.failure(
-                IllegalStateException(
-                    "$lastErr. If your ISP blocks vpngate.net, enable a WireGuard/VPN connection, enter a working mirror URL, or import a VPNGate CSV file."
-                )
+                IllegalStateException("$lastErr. Using bundled/cached servers — tap Refresh again or import a CSV.")
             )
         }
 
@@ -191,7 +199,7 @@ object VpnGateEngine {
         if (parsed.isEmpty()) {
             return Result.failure(IllegalArgumentException("No valid VPNGate OpenVPN servers found in the CSV data."))
         }
-        saveCachedServers(context, parsed)
+        saveCachedServers(context, parsed, markFresh = true)
         return Result.success(parsed)
     }
 
@@ -237,107 +245,5 @@ object VpnGateEngine {
         val first = Character.codePointAt(cc, 0) - 0x41 + 0x1F1E6
         val second = Character.codePointAt(cc, 1) - 0x41 + 0x1F1E6
         return String(Character.toChars(first)) + String(Character.toChars(second))
-    }
-
-    fun isOpenVpnInstalled(context: Context): String? {
-        val pm = context.packageManager
-        val candidates = listOf("de.blinkt.openvpn", "net.openvpn.openvpn")
-        return candidates.firstOrNull { pkg ->
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getPackageInfo(pkg, 0)
-                }
-                true
-            }.getOrDefault(false)
-        }
-    }
-
-    suspend fun saveAndLaunchOvpn(context: Context, server: VpnGateServer): OvpnLaunchResult =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = Base64.decode(server.ovpnBase64, Base64.DEFAULT)
-                val safeCc = server.countryShort.replace(Regex("[^A-Za-z0-9]"), "").ifBlank { "VPN" }
-                val safeIp = server.ip.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                val fileName = "VPNGate_${safeCc}_${safeIp}.ovpn"
-
-                // 1) Save permanent copy to Downloads/DayVBrowser
-                val savedLabel = saveToDownloads(context, fileName, bytes)
-
-                // 2) Prepare FileProvider URI for reliable OpenVPN Intent handoff
-                val shareDir = File(context.cacheDir, "share").apply { mkdirs() }
-                val shareFile = File(shareDir, fileName)
-                shareFile.writeBytes(bytes)
-                val contentUri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    shareFile
-                )
-
-                val openVpnPkg = isOpenVpnInstalled(context)
-                if (openVpnPkg == null) {
-                    // Still try any installed handler for application/x-openvpn-profile
-                    val generic = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(contentUri, "application/x-openvpn-profile")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    val resolved = context.packageManager.queryIntentActivities(generic, 0)
-                    if (resolved.isEmpty()) {
-                        return@withContext OvpnLaunchResult.NeedsOpenVpnApp(savedLabel)
-                    }
-                    withContext(Dispatchers.Main) {
-                        context.startActivity(Intent.createChooser(generic, "Import into OpenVPN").apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        })
-                    }
-                    return@withContext OvpnLaunchResult.Launched("OpenVPN handler", savedLabel)
-                }
-
-                val targetIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(contentUri, "application/x-openvpn-profile")
-                    setPackage(openVpnPkg)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                val label = if (openVpnPkg == "de.blinkt.openvpn") "OpenVPN for Android" else "OpenVPN Connect"
-                withContext(Dispatchers.Main) {
-                    runCatching {
-                        context.startActivity(targetIntent)
-                    }.onFailure {
-                        val fallback = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(contentUri, "application/x-openvpn-profile")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        context.startActivity(Intent.createChooser(fallback, "Open .ovpn profile").apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        })
-                    }
-                }
-                OvpnLaunchResult.Launched(label, savedLabel)
-            }.getOrElse { err ->
-                OvpnLaunchResult.Failed(err.message ?: "Failed to decode .ovpn config")
-            }
-        }
-
-    private fun saveToDownloads(context: Context, fileName: String, bytes: ByteArray): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/x-openvpn-profile")
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DayVBrowser")
-                }
-                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    return "Downloads/DayVBrowser/$fileName"
-                }
-            }
-        }
-        val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "DayVBrowser").apply { mkdirs() }
-        val file = File(dir, fileName)
-        file.writeBytes(bytes)
-        return file.name
     }
 }

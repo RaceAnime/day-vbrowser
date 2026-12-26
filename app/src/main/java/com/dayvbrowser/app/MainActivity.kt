@@ -136,6 +136,8 @@ import com.dayvbrowser.app.engine.DayGeckoEngine
 import com.dayvbrowser.app.engine.DownloadEngine
 import com.dayvbrowser.app.engine.DownloadStatus
 import com.dayvbrowser.app.engine.HlsProbe
+import com.dayvbrowser.app.engine.OpenVpnManager
+import com.dayvbrowser.app.engine.OvpnState
 import com.dayvbrowser.app.engine.ThumbnailLoader
 import com.dayvbrowser.app.engine.UpdateCheckResult
 import com.dayvbrowser.app.engine.UpdateChecker
@@ -362,9 +364,22 @@ private fun DayVBrowserRoot(
     var showVpn by remember { mutableStateOf(false) }
     var showLibrary by remember { mutableStateOf(false) }
     val wgState by WireGuardManager.tunnelState.collectAsState()
+    val ovpnState by OpenVpnManager.state.collectAsState()
+    val ovpnActiveName by OpenVpnManager.activeName.collectAsState()
+    val ovpnStatusText by OpenVpnManager.statusText.collectAsState()
     val isWgUp = wgState == Tunnel.State.UP
+    val isOvpnUp = ovpnState == OvpnState.CONNECTED
+    val isOvpnBusy = ovpnState == OvpnState.CONNECTING
+    val anyVpnUp = isWgUp || isOvpnUp
+    val vpnLabel = when {
+        isOvpnUp -> "OpenVPN · ${ovpnActiveName.ifBlank { "Connected" }}"
+        isWgUp -> "WireGuard · Encrypted"
+        isOvpnBusy -> ovpnStatusText.ifBlank { "Connecting…" }
+        else -> "VPN Off · Tap to connect"
+    }
     LaunchedEffect(Unit) {
         WireGuardManager.ensureLoaded(context)
+        OpenVpnManager.ensureLoaded(context)
     }
     var showSettings by remember { mutableStateOf(false) }
     var showAddDownloadDialog by remember { mutableStateOf(false) }
@@ -579,12 +594,26 @@ private fun DayVBrowserRoot(
                     }
                 }
 
-                // 1-Tap VPN Hub button (emerald glow when WireGuard is connected)
+                // 1-Tap VPN Hub button (emerald glow when OpenVPN or WireGuard is connected)
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .background(if (isWgUp) palette.success.copy(alpha = 0.18f) else palette.surface)
-                        .border(1.dp, if (isWgUp) palette.success else palette.border, RoundedCornerShape(12.dp))
+                        .background(
+                            when {
+                                anyVpnUp -> palette.success.copy(alpha = 0.2f)
+                                isOvpnBusy -> palette.goldSoft
+                                else -> palette.surface
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            when {
+                                anyVpnUp -> palette.success
+                                isOvpnBusy -> palette.gold
+                                else -> palette.border
+                            },
+                            RoundedCornerShape(12.dp)
+                        )
                         .clickable { showVpn = true }
                         .padding(horizontal = 7.dp, vertical = 8.dp)
                 ) {
@@ -592,10 +621,10 @@ private fun DayVBrowserRoot(
                         Icon(
                             Icons.Rounded.VpnKey,
                             "VPN Hub",
-                            tint = if (isWgUp) palette.success else palette.gold,
+                            tint = if (anyVpnUp) palette.success else palette.gold,
                             modifier = Modifier.size(16.dp)
                         )
-                        if (isWgUp) {
+                        if (anyVpnUp) {
                             Text("ON", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = palette.success)
                         }
                     }
@@ -744,6 +773,14 @@ private fun DayVBrowserRoot(
                         bookmarks = bookmarks,
                         totalBlocked = settings.totalBlocked + sessionBlocked,
                         addonCount = installedAddons.size,
+                        vpnConnected = anyVpnUp,
+                        vpnConnecting = isOvpnBusy,
+                        vpnStatusLabel = vpnLabel,
+                        onOpenVpn = { showVpn = true },
+                        onDisconnectVpn = {
+                            if (isOvpnUp || isOvpnBusy) OpenVpnManager.disconnect(context)
+                            if (isWgUp) WireGuardManager.disconnect(context)
+                        },
                         onNavigate = { navigate(it) },
                         onOpenAddons = { showAddons = true },
                         onOpenShield = { showShield = true },
@@ -1423,8 +1460,8 @@ private fun DayVBrowserRoot(
 
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (isWgUp) palette.success.copy(alpha = 0.14f) else palette.goldSoft,
-                    border = BorderStroke(1.dp, if (isWgUp) palette.success else palette.gold.copy(alpha = 0.6f)),
+                    color = if (anyVpnUp) palette.success.copy(alpha = 0.14f) else palette.goldSoft,
+                    border = BorderStroke(1.dp, if (anyVpnUp) palette.success else palette.gold.copy(alpha = 0.6f)),
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
                         showShield = false
                         showVpn = true
@@ -1435,15 +1472,15 @@ private fun DayVBrowserRoot(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.padding(12.dp)
                     ) {
-                        Icon(Icons.Rounded.VpnKey, null, tint = if (isWgUp) palette.success else palette.gold)
+                        Icon(Icons.Rounded.VpnKey, null, tint = if (anyVpnUp) palette.success else palette.gold)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                if (isWgUp) "VPN Hub (WireGuard Connected)" else "Open VPN Hub (WireGuard & VPNGate)",
+                                if (anyVpnUp) "VPN Hub ($vpnLabel)" else "Open VPN Hub (Built-in OpenVPN & WireGuard)",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
                                 color = palette.ink
                             )
-                            Text("Built-in WireGuard tunnel + live VPNGate picker", fontSize = 11.sp, color = palette.muted)
+                            Text("Zero external apps · 1-tap VPNGate + WireGuard", fontSize = 11.sp, color = palette.muted)
                         }
                     }
                 }
@@ -1451,13 +1488,13 @@ private fun DayVBrowserRoot(
         }
     }
 
-    // === DAY VPN HUB (WIREGUARD + VPNGATE) SHEET ===
+    // === DAY VPN HUB (BUILT-IN OPENVPN + WIREGUARD + VPNGATE) SHEET ===
     if (showVpn) {
         VpnHubSheet(
             palette = palette,
             onDismiss = { showVpn = false },
             onOpenShield = { showShield = true },
-            onOpenExternalUrl = { url -> openExternalUrl(context, url) }
+            onNavigateUrl = { url -> navigate(url) }
         )
     }
 
@@ -1545,8 +1582,8 @@ private fun DayVBrowserRoot(
                 Text("Version ${BuildConfig.VERSION_NAME} · GeckoView 136 (arm64)", fontSize = 12.sp, color = palette.gold)
 
                 SettingSwitch(
-                    if (settings.darkMode) "Royal Gold Dark Mode" else "Champagne Sovereign Light",
-                    "Toggle between obsidian gold & parchment gold",
+                    if (settings.darkMode) "Obsidian Cyber Cyan (Dark)" else "Arctic Frost Cyan (Light)",
+                    "Distinct Day VBrowser theme · Instant toggle",
                     settings.darkMode,
                     palette
                 ) { onUpdateSettings(settings.copy(darkMode = it)) }
@@ -1661,6 +1698,11 @@ private fun DayHomeScreen(
     bookmarks: List<BookmarkEntry>,
     totalBlocked: Long,
     addonCount: Int,
+    vpnConnected: Boolean,
+    vpnConnecting: Boolean,
+    vpnStatusLabel: String,
+    onOpenVpn: () -> Unit,
+    onDisconnectVpn: () -> Unit,
     onNavigate: (String) -> Unit,
     onOpenAddons: () -> Unit,
     onOpenShield: () -> Unit,
@@ -1674,18 +1716,26 @@ private fun DayHomeScreen(
             .padding(horizontal = 20.dp)
             .verticalScroll(rememberScrollState())
     ) {
-        Spacer(Modifier.height(34.dp))
-        // Sovereign Gold Crown Emblem
+        Spacer(Modifier.height(28.dp))
+        // Cyber Cyan -> Emerald Shield "V" Emblem (distinct from Day Browser gold crown)
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(74.dp)
+                .size(76.dp)
                 .clip(RoundedCornerShape(24.dp))
                 .background(Brush.linearGradient(listOf(palette.gold, palette.goldDeep)))
         ) {
-            Text("♛", fontSize = 36.sp, color = palette.onGold)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(palette.bg)
+            ) {
+                Text("V", fontSize = 32.sp, fontWeight = FontWeight.Black, color = palette.gold)
+            }
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
         Text("Day VBrowser", fontWeight = FontWeight.ExtraBold, fontSize = 28.sp, color = palette.ink)
         Spacer(Modifier.height(4.dp))
         Surface(
@@ -1694,16 +1744,89 @@ private fun DayHomeScreen(
             border = BorderStroke(1.dp, palette.gold.copy(alpha = 0.5f))
         ) {
             Text(
-                "GREAT LOVE SOVEREIGN EDITION",
+                "GREAT LOVE SOVEREIGN",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp,
+                letterSpacing = 1.6.sp,
                 color = palette.gold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
         }
 
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(16.dp))
+
+        // Live 1-Tap VPN Status Hero Card
+        val vpnAccent = when {
+            vpnConnected -> palette.success
+            vpnConnecting -> palette.gold
+            else -> palette.gold.copy(alpha = 0.75f)
+        }
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = if (vpnConnected) palette.success.copy(alpha = 0.14f) else palette.surface,
+            border = BorderStroke(1.dp, if (vpnConnected) palette.success else palette.border),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).clickable(onClick = onOpenVpn)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(vpnAccent.copy(alpha = 0.18f))
+                ) {
+                    if (vpnConnecting) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, color = vpnAccent, modifier = Modifier.size(20.dp))
+                    } else {
+                        Icon(Icons.Rounded.VpnKey, null, tint = vpnAccent, modifier = Modifier.size(22.dp))
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        when {
+                            vpnConnected -> "VPN Protected"
+                            vpnConnecting -> "Connecting VPN…"
+                            else -> "Built-in VPN Ready"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = palette.ink
+                    )
+                    Text(
+                        vpnStatusLabel,
+                        fontSize = 11.sp,
+                        color = if (vpnConnected) palette.success else palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (vpnConnected || vpnConnecting) palette.danger.copy(alpha = 0.16f) else palette.gold,
+                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                        if (vpnConnected || vpnConnecting) onDisconnectVpn() else onOpenVpn()
+                    }
+                ) {
+                    Text(
+                        when {
+                            vpnConnected -> "Stop"
+                            vpnConnecting -> "Cancel"
+                            else -> "Open"
+                        },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (vpnConnected || vpnConnecting) palette.danger else palette.onGold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         // Live Stats Row
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {

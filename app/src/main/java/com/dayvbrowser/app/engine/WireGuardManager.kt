@@ -5,6 +5,7 @@ import android.content.Intent
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
+import com.wireguard.crypto.KeyPair
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -162,11 +163,55 @@ object WireGuardManager {
         saveProfiles(context, updated)
     }
 
+    /**
+     * Generates a fresh Curve25519 WireGuard keypair and ready-to-edit .conf template
+     * so users can create configs directly inside Day VBrowser without external tools.
+     */
+    fun generateStarterTemplate(): Pair<String, String> {
+        val kp = KeyPair()
+        val pub = kp.publicKey.toBase64()
+        val priv = kp.privateKey.toBase64()
+        val conf = """
+            [Interface]
+            PrivateKey = $priv
+            Address = 10.66.66.2/32
+            DNS = 1.1.1.1, 1.0.0.1
+
+            [Peer]
+            # Share your PublicKey with your VPN server/router:
+            # $pub
+            PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
+            Endpoint = vpn.example.com:51820
+            AllowedIPs = 0.0.0.0/0, ::/0
+            PersistentKeepalive = 25
+        """.trimIndent()
+        return pub to conf
+    }
+
+    fun disconnectSync(context: Context) {
+        runCatching {
+            val b = getBackend(context)
+            val tunnel = currentTunnel ?: _activeProfileId.value?.let { makeTunnel(it) }
+            if (tunnel != null) {
+                b.setState(tunnel, Tunnel.State.DOWN, null)
+            }
+            prefs(context).edit().remove(KEY_ACTIVE_ID).apply()
+            _tunnelState.value = Tunnel.State.DOWN
+            _activeProfileId.value = null
+            _trafficBytes.value = 0L to 0L
+            stopStatsPolling()
+        }
+    }
+
     fun connect(context: Context, profile: WireGuardProfile, onDone: (Result<Unit>) -> Unit = {}) {
         ensureLoaded(context)
         _isBusy.value = true
         _lastError.value = ""
         scope.launch {
+            // Only one Android VpnService can run at a time: stop OpenVPN cleanly first.
+            if (OpenVpnManager.state.value != OvpnState.DISCONNECTED) {
+                withContext(Dispatchers.Main) { OpenVpnManager.disconnect(context) }
+            }
             val result = runCatching {
                 val b = getBackend(context)
                 // Tear down previous tunnel cleanly if switching profiles

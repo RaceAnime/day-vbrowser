@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayvbrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1000
-        versionName = "1.0.0"
+        versionCode = 2000
+        versionName = "2.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -78,6 +78,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Required so OpenVPN 2.x can exec libovpnexec.so directly from nativeLibraryDir on Android 10-16
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -94,6 +98,9 @@ dependencies {
 
     // WireGuard official Android VPN tunnel engine (Apache-2.0): native built-in VpnService
     implementation("com.wireguard.android:tunnel:1.0.20260102")
+
+    // Embedded native OpenVPN engine (ics-openvpn 2.x + OpenVPN 3, Apache-2.0 AAR): ZERO external app required!
+    implementation("com.fleetvpn:openvpn:1.0.15")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

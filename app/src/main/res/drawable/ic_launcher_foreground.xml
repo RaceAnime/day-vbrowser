@@ -1,23 +1,62 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Radiant Gold Sovereign Crown + Sunburst emblem -->
+    <!-- Deep Midnight Obsidian background -->
     <path
-        android:fillColor="#161926"
+        android:fillColor="#050B14"
         android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Subtle glowing cyan-emerald radial aura -->
     <path
-        android:fillColor="#F5C563"
-        android:fillAlpha="0.16"
-        android:pathData="M54,18A36,36 0 1,0 54,90A36,36 0 1,0 54,18z" />
+        android:fillColor="#22D3EE"
+        android:fillAlpha="0.14"
+        android:pathData="M54,14A40,40 0 1,0 54,94A40,40 0 1,0 54,14z" />
     <path
-        android:fillColor="#F5C563"
-        android:pathData="M31,64L27,39L43,50L54,32L65,50L81,39L77,64Z" />
+        android:fillColor="#10B981"
+        android:fillAlpha="0.10"
+        android:pathData="M54,23A31,31 0 1,0 54,85A31,31 0 1,0 54,23z" />
+
+    <!-- Outer Cyber Shield with Cyan -> Emerald gradient -->
+    <path android:pathData="M54,20L80,31V53C80,69.5 68.5,82.5 54,88C39.5,82.5 28,69.5 28,53V31L54,20Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="28"
+                android:startY="20"
+                android:endX="80"
+                android:endY="88">
+                <item android:offset="0.0" android:color="#22D3EE" />
+                <item android:offset="0.55" android:color="#06B6D4" />
+                <item android:offset="1.0" android:color="#10B981" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner dark shield cutout -->
     <path
-        android:fillColor="#D4AF37"
-        android:pathData="M31,68h46v7h-46z" />
+        android:fillColor="#071120"
+        android:pathData="M54,26L74,34.5V52.5C74,65.5 65.2,75.8 54,80.5C42.8,75.8 34,65.5 34,52.5V34.5L54,26Z" />
+
+    <!-- Bold geometric "V" VPN glyph -->
+    <path android:pathData="M41.5,41L50,41L54,57L58,41L66.5,41L57.5,69L50.5,69Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="41"
+                android:startY="41"
+                android:endX="66"
+                android:endY="69">
+                <item android:offset="0.0" android:color="#67E8F9" />
+                <item android:offset="1.0" android:color="#34D399" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Glowing top emerald shield beacon -->
     <path
-        android:fillColor="#FFF3C4"
-        android:pathData="M54,44a5,5 0 1,0 0,10a5,5 0 1,0 0,-10z" />
+        android:fillColor="#34D399"
+        android:pathData="M54,32a3.2,3.2 0 1,0 0,6.4a3.2,3.2 0 1,0 0,-6.4z" />
 </vector>

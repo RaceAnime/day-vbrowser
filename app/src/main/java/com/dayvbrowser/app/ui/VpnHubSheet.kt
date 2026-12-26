@@ -28,12 +28,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FileOpen
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -64,12 +64,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.dayvbrowser.app.engine.OvpnLaunchResult
+import com.dayvbrowser.app.engine.OpenVpnManager
+import com.dayvbrowser.app.engine.OpenVpnProfile
+import com.dayvbrowser.app.engine.OvpnState
 import com.dayvbrowser.app.engine.VpnGateEngine
 import com.dayvbrowser.app.engine.VpnGateServer
 import com.dayvbrowser.app.engine.VpnGateSort
@@ -83,19 +87,36 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private sealed class PendingVpnAction {
+    data class ConnectWireGuard(val profile: WireGuardProfile) : PendingVpnAction()
+    data class ConnectOpenVpnServer(val server: VpnGateServer) : PendingVpnAction()
+    data class ConnectOpenVpnProfile(val profile: OpenVpnProfile) : PendingVpnAction()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VpnHubSheet(
     palette: DayPalette,
     onDismiss: () -> Unit,
     onOpenShield: () -> Unit,
-    onOpenExternalUrl: (String) -> Unit
+    onNavigateUrl: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=WireGuard, 1=VPNGate, 2=Info
+    var selectedTab by remember { mutableIntStateOf(0) } // 0=VPNGate (1-tap), 1=OpenVPN, 2=WireGuard
+
+    // OpenVPN state
+    val ovpnState by OpenVpnManager.state.collectAsState()
+    val ovpnStatusText by OpenVpnManager.statusText.collectAsState()
+    val ovpnActiveName by OpenVpnManager.activeName.collectAsState()
+    val ovpnActiveIp by OpenVpnManager.activeIp.collectAsState()
+    val ovpnTraffic by OpenVpnManager.trafficBytes.collectAsState()
+    val ovpnError by OpenVpnManager.lastError.collectAsState()
+    val ovpnLog by OpenVpnManager.recentLog.collectAsState()
+    val ovpnProfiles by OpenVpnManager.profiles.collectAsState()
+    val useOvpn3 by OpenVpnManager.useOpenVpn3.collectAsState()
 
     // WireGuard state
     val wgProfiles by WireGuardManager.profiles.collectAsState()
@@ -104,97 +125,149 @@ fun VpnHubSheet(
     val wgTraffic by WireGuardManager.trafficBytes.collectAsState()
     val wgBusy by WireGuardManager.isBusy.collectAsState()
     val wgError by WireGuardManager.lastError.collectAsState()
+
     val isWgUp = wgState == Tunnel.State.UP
+    val isOvpnUp = ovpnState == OvpnState.CONNECTED
+    val isOvpnBusy = ovpnState == OvpnState.CONNECTING
+    val anyConnected = isWgUp || isOvpnUp
 
-    var pendingConnectProfile by remember { mutableStateOf<WireGuardProfile?>(null) }
+    var pendingAction by remember { mutableStateOf<PendingVpnAction?>(null) }
+
+    // Dialog states
     var showPasteWgDialog by remember { mutableStateOf(false) }
+    var wgTemplateInitial by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showPasteOvpnDialog by remember { mutableStateOf(false) }
+    var showPasteCsvDialog by remember { mutableStateOf(false) }
 
-    // VPNGate state
+    // VPNGate state (auto-loads bundled starter seed immediately on first launch!)
     var mirrorUrl by remember { mutableStateOf(VpnGateEngine.loadMirrorUrl(context)) }
-    var servers by remember { mutableStateOf(VpnGateEngine.loadCachedServers(context)) }
+    var servers by remember { mutableStateOf(VpnGateEngine.loadServersOrSeed(context)) }
     var cacheTime by remember { mutableStateOf(VpnGateEngine.loadCacheTime(context)) }
     var loadingServers by remember { mutableStateOf(false) }
     var vpnGateError by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(VpnGateSort.SPEED) }
-    var showPasteCsvDialog by remember { mutableStateOf(false) }
-    var needsOpenVpnFile by remember { mutableStateOf<String?>(null) }
-    var launchingServerIp by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         WireGuardManager.ensureLoaded(context)
+        OpenVpnManager.ensureLoaded(context)
+    }
+
+    fun executeAction(action: PendingVpnAction) {
+        when (action) {
+            is PendingVpnAction.ConnectWireGuard -> {
+                WireGuardManager.connect(context, action.profile) { res ->
+                    res.onSuccess {
+                        Toast.makeText(context, "WireGuard connected: ${action.profile.name}", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "WireGuard failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            is PendingVpnAction.ConnectOpenVpnServer -> {
+                val s = action.server
+                runCatching {
+                    val cfg = s.decodeOvpn()
+                    OpenVpnManager.connectRaw(
+                        context = context,
+                        configText = cfg,
+                        displayName = "${s.flagEmoji} ${s.countryLong}",
+                        serverIp = s.ip,
+                        username = "vpn",
+                        password = "vpn"
+                    ) { res ->
+                        res.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "OpenVPN failed", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.onFailure { err ->
+                    Toast.makeText(context, "Failed to decode .ovpn: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+            is PendingVpnAction.ConnectOpenVpnProfile -> {
+                val p = action.profile
+                OpenVpnManager.connectRaw(
+                    context = context,
+                    configText = p.configText,
+                    displayName = p.name,
+                    serverIp = p.remoteHint,
+                    username = p.username,
+                    password = p.password
+                ) { res ->
+                    res.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "OpenVPN failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val profile = pendingConnectProfile
-        pendingConnectProfile = null
-        if (result.resultCode == Activity.RESULT_OK && profile != null) {
-            WireGuardManager.connect(context, profile) { res ->
-                res.onSuccess {
-                    Toast.makeText(context, "WireGuard connected: ${profile.name}", Toast.LENGTH_SHORT).show()
-                }.onFailure { err ->
-                    Toast.makeText(context, err.message ?: "WireGuard failed", Toast.LENGTH_LONG).show()
-                }
-            }
-        } else if (profile != null) {
-            Toast.makeText(context, "VPN permission denied", Toast.LENGTH_SHORT).show()
+        val action = pendingAction
+        pendingAction = null
+        if (result.resultCode == Activity.RESULT_OK && action != null) {
+            executeAction(action)
+        } else if (action != null) {
+            Toast.makeText(context, "VPN permission is required to connect", Toast.LENGTH_SHORT).show()
         }
     }
 
-    val wgFilePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val read = withContext(Dispatchers.IO) { readTextFromUri(context, uri) }
-            read.onSuccess { (fileName, content) ->
-                WireGuardManager.addProfile(context, fileName, content)
-                    .onSuccess { p -> Toast.makeText(context, "Imported ${p.name}", Toast.LENGTH_SHORT).show() }
-                    .onFailure { e -> Toast.makeText(context, "Invalid .conf: ${e.message}", Toast.LENGTH_LONG).show() }
-            }.onFailure { e ->
-                Toast.makeText(context, "Read failed: ${e.message}", Toast.LENGTH_LONG).show()
-            }
+    fun requestConnect(action: PendingVpnAction) {
+        val permIntent = when (action) {
+            is PendingVpnAction.ConnectWireGuard -> WireGuardManager.prepareVpn(context)
+            else -> OpenVpnManager.prepareVpn(context)
         }
-    }
-
-    val csvFilePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val read = withContext(Dispatchers.IO) { readTextFromUri(context, uri) }
-            read.onSuccess { (_, content) ->
-                VpnGateEngine.importCsv(context, content)
-                    .onSuccess { list ->
-                        servers = list
-                        cacheTime = System.currentTimeMillis()
-                        vpnGateError = ""
-                        Toast.makeText(context, "Loaded ${list.size} VPNGate servers", Toast.LENGTH_SHORT).show()
-                    }
-                    .onFailure { e ->
-                        vpnGateError = e.message ?: "Invalid CSV"
-                    }
-            }.onFailure { e ->
-                vpnGateError = e.message ?: "Could not read CSV file"
-            }
-        }
-    }
-
-    fun startWireGuard(profile: WireGuardProfile) {
-        val permIntent = WireGuardManager.prepareVpn(context)
         if (permIntent != null) {
-            pendingConnectProfile = profile
+            pendingAction = action
             vpnPermissionLauncher.launch(permIntent)
         } else {
-            WireGuardManager.connect(context, profile) { res ->
-                res.onSuccess {
-                    Toast.makeText(context, "WireGuard connected: ${profile.name}", Toast.LENGTH_SHORT).show()
-                }.onFailure { err ->
-                    Toast.makeText(context, err.message ?: "WireGuard failed", Toast.LENGTH_LONG).show()
+            executeAction(action)
+        }
+    }
+
+    val wgFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            withContext(Dispatchers.IO) { readTextFromUri(context, uri) }
+                .onSuccess { (fileName, content) ->
+                    WireGuardManager.addProfile(context, fileName, content)
+                        .onSuccess { p -> Toast.makeText(context, "Imported ${p.name}", Toast.LENGTH_SHORT).show() }
+                        .onFailure { e -> Toast.makeText(context, "Invalid .conf: ${e.message}", Toast.LENGTH_LONG).show() }
                 }
-            }
+                .onFailure { e -> Toast.makeText(context, "Read failed: ${e.message}", Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    val ovpnFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            withContext(Dispatchers.IO) { readTextFromUri(context, uri) }
+                .onSuccess { (fileName, content) ->
+                    OpenVpnManager.addProfile(context, fileName, content)
+                        .onSuccess { p -> Toast.makeText(context, "Imported ${p.name}", Toast.LENGTH_SHORT).show() }
+                        .onFailure { e -> Toast.makeText(context, "Invalid .ovpn: ${e.message}", Toast.LENGTH_LONG).show() }
+                }
+                .onFailure { e -> Toast.makeText(context, "Read failed: ${e.message}", Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    val csvFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            withContext(Dispatchers.IO) { readTextFromUri(context, uri) }
+                .onSuccess { (_, content) ->
+                    VpnGateEngine.importCsv(context, content)
+                        .onSuccess { list ->
+                            servers = list
+                            cacheTime = System.currentTimeMillis()
+                            vpnGateError = ""
+                            Toast.makeText(context, "Loaded ${list.size} servers", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { e -> vpnGateError = e.message ?: "Invalid CSV" }
+                }
+                .onFailure { e -> vpnGateError = e.message ?: "Read failed" }
         }
     }
 
@@ -208,9 +281,9 @@ fun VpnHubSheet(
             res.onSuccess { list ->
                 servers = list
                 cacheTime = System.currentTimeMillis()
-                Toast.makeText(context, "Loaded ${list.size} live servers", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Updated ${list.size} live VPNGate relays", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
-                vpnGateError = err.message ?: "Failed to fetch VPNGate servers"
+                vpnGateError = err.message ?: "Failed to refresh mirrors"
             }
         }
     }
@@ -223,7 +296,7 @@ fun VpnHubSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.88f)
+                .fillMaxHeight(0.9f)
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -238,68 +311,112 @@ fun VpnHubSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.VpnKey, null, tint = if (isWgUp) palette.success else palette.gold)
+                    Icon(Icons.Rounded.VpnKey, null, tint = if (anyConnected) palette.success else palette.gold)
                     Text("Day VPN Hub", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = palette.ink)
+                }
+                val badgeText = when {
+                    isOvpnUp -> "OVPN LIVE"
+                    isWgUp -> "WG LIVE"
+                    isOvpnBusy -> "CONNECTING"
+                    else -> "BUILT-IN READY"
+                }
+                val badgeColor = when {
+                    anyConnected -> palette.success
+                    isOvpnBusy -> palette.gold
+                    else -> palette.muted
                 }
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = if (isWgUp) palette.success.copy(alpha = 0.16f) else palette.surfaceElevated,
-                    border = BorderStroke(1.dp, if (isWgUp) palette.success else palette.border)
+                    color = badgeColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.7f))
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (isWgUp) palette.success else palette.muted)
-                        )
-                        Text(
-                            if (isWgUp) "WG ACTIVE" else "DISCONNECTED",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isWgUp) palette.success else palette.muted
-                        )
+                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(badgeColor))
+                        Text(badgeText, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = badgeColor)
                     }
                 }
             }
 
             // Segmented Tabs
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                listOf("WireGuard", "VPNGate", "Engines").forEachIndexed { idx, label ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("VPNGate 1-Tap", "OpenVPN", "WireGuard").forEachIndexed { idx, label ->
                     val sel = selectedTab == idx
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = if (sel) palette.goldSoft else palette.surfaceElevated,
                         border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { selectedTab = idx }
+                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable { selectedTab = idx }
                     ) {
                         Text(
                             label,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                             color = if (sel) palette.gold else palette.muted,
                             maxLines = 1,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 9.dp),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp)
                         )
                     }
                 }
             }
 
             when (selectedTab) {
-                0 -> WireGuardTabContent(
+                0 -> VpnGateNativeTab(
+                    palette = palette,
+                    ovpnState = ovpnState,
+                    ovpnStatusText = ovpnStatusText,
+                    ovpnActiveName = ovpnActiveName,
+                    ovpnActiveIp = ovpnActiveIp,
+                    ovpnTraffic = ovpnTraffic,
+                    ovpnError = ovpnError,
+                    ovpnLog = ovpnLog,
+                    servers = servers,
+                    cacheTime = cacheTime,
+                    mirrorUrl = mirrorUrl,
+                    onMirrorChange = { mirrorUrl = it },
+                    onFetch = { fetchVpnGate() },
+                    onImportCsv = { csvFilePicker.launch(arrayOf("*/*")) },
+                    onOpenPasteCsv = { showPasteCsvDialog = true },
+                    loading = loadingServers,
+                    errorText = vpnGateError,
+                    searchQuery = searchQuery,
+                    onSearchChange = { searchQuery = it },
+                    sortMode = sortMode,
+                    onSortChange = { sortMode = it },
+                    onConnectServer = { srv -> requestConnect(PendingVpnAction.ConnectOpenVpnServer(srv)) },
+                    onDisconnect = { OpenVpnManager.disconnect(context) },
+                    onCheckIp = {
+                        onDismiss()
+                        onNavigateUrl("https://ipinfo.io")
+                    }
+                )
+
+                1 -> CustomOpenVpnTab(
+                    palette = palette,
+                    profiles = ovpnProfiles,
+                    ovpnState = ovpnState,
+                    ovpnActiveName = ovpnActiveName,
+                    ovpnStatusText = ovpnStatusText,
+                    ovpnTraffic = ovpnTraffic,
+                    ovpnError = ovpnError,
+                    useOpenVpn3 = useOvpn3,
+                    onToggleOpenVpn3 = { OpenVpnManager.setUseOpenVpn3(context, it) },
+                    onImportFile = { ovpnFilePicker.launch(arrayOf("*/*")) },
+                    onOpenPaste = { showPasteOvpnDialog = true },
+                    onConnect = { requestConnect(PendingVpnAction.ConnectOpenVpnProfile(it)) },
+                    onDisconnect = { OpenVpnManager.disconnect(context) },
+                    onDelete = { OpenVpnManager.removeProfile(context, it.id) },
+                    onOpenShield = {
+                        onDismiss()
+                        onOpenShield()
+                    }
+                )
+
+                2 -> WireGuardTabContent(
                     palette = palette,
                     profiles = wgProfiles,
                     activeProfileId = wgActiveId,
@@ -309,62 +426,23 @@ fun VpnHubSheet(
                     errorText = wgError,
                     onClearError = { WireGuardManager.clearError() },
                     onImportFile = { wgFilePicker.launch(arrayOf("*/*")) },
-                    onOpenPaste = { showPasteWgDialog = true },
-                    onConnect = { startWireGuard(it) },
+                    onOpenPaste = {
+                        wgTemplateInitial = null
+                        showPasteWgDialog = true
+                    },
+                    onGenerateTemplate = {
+                        val (pub, conf) = WireGuardManager.generateStarterTemplate()
+                        wgTemplateInitial = "Generated WG" to conf
+                        showPasteWgDialog = true
+                        Toast.makeText(context, "Generated Curve25519 keypair! PubKey in comment.", Toast.LENGTH_LONG).show()
+                    },
+                    onConnect = { requestConnect(PendingVpnAction.ConnectWireGuard(it)) },
                     onDisconnect = {
                         WireGuardManager.disconnect(context) {
                             Toast.makeText(context, "WireGuard disconnected", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onDelete = { WireGuardManager.removeProfile(context, it.id) }
-                )
-
-                1 -> VpnGateTabContent(
-                    palette = palette,
-                    mirrorUrl = mirrorUrl,
-                    onMirrorChange = { mirrorUrl = it },
-                    onFetch = { fetchVpnGate() },
-                    onImportCsv = { csvFilePicker.launch(arrayOf("*/*")) },
-                    onOpenPasteCsv = { showPasteCsvDialog = true },
-                    loading = loadingServers,
-                    errorText = vpnGateError,
-                    servers = servers,
-                    cacheTime = cacheTime,
-                    searchQuery = searchQuery,
-                    onSearchChange = { searchQuery = it },
-                    sortMode = sortMode,
-                    onSortChange = { sortMode = it },
-                    launchingIp = launchingServerIp,
-                    onSelectServer = { srv ->
-                        launchingServerIp = srv.ip
-                        scope.launch {
-                            val res = VpnGateEngine.saveAndLaunchOvpn(context, srv)
-                            launchingServerIp = null
-                            when (res) {
-                                is OvpnLaunchResult.Launched -> {
-                                    Toast.makeText(
-                                        context,
-                                        "Opening in ${res.appName} (saved ${res.savedFile})",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                                is OvpnLaunchResult.NeedsOpenVpnApp -> {
-                                    needsOpenVpnFile = res.savedFile
-                                }
-                                is OvpnLaunchResult.Failed -> {
-                                    Toast.makeText(context, res.error, Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    }
-                )
-
-                2 -> VpnEnginesInfoTab(
-                    palette = palette,
-                    onOpenShield = {
-                        onDismiss()
-                        onOpenShield()
-                    }
                 )
             }
         }
@@ -373,16 +451,35 @@ fun VpnHubSheet(
     if (showPasteWgDialog) {
         PasteWireGuardDialog(
             palette = palette,
-            onDismiss = { showPasteWgDialog = false },
+            initialName = wgTemplateInitial?.first.orEmpty(),
+            initialConfig = wgTemplateInitial?.second.orEmpty(),
+            onDismiss = {
+                showPasteWgDialog = false
+                wgTemplateInitial = null
+            },
             onSave = { name, conf ->
                 WireGuardManager.addProfile(context, name, conf)
                     .onSuccess { p ->
                         showPasteWgDialog = false
+                        wgTemplateInitial = null
                         Toast.makeText(context, "Saved ${p.name}", Toast.LENGTH_SHORT).show()
                     }
-                    .onFailure { e ->
-                        Toast.makeText(context, "Invalid .conf: ${e.message}", Toast.LENGTH_LONG).show()
+                    .onFailure { e -> Toast.makeText(context, "Invalid .conf: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        )
+    }
+
+    if (showPasteOvpnDialog) {
+        PasteOpenVpnDialog(
+            palette = palette,
+            onDismiss = { showPasteOvpnDialog = false },
+            onSave = { name, conf, user, pass ->
+                OpenVpnManager.addProfile(context, name, conf, user, pass)
+                    .onSuccess { p ->
+                        showPasteOvpnDialog = false
+                        Toast.makeText(context, "Saved ${p.name}", Toast.LENGTH_SHORT).show()
                     }
+                    .onFailure { e -> Toast.makeText(context, "Invalid .ovpn: ${e.message}", Toast.LENGTH_LONG).show() }
             }
         )
     }
@@ -398,43 +495,480 @@ fun VpnHubSheet(
                         cacheTime = System.currentTimeMillis()
                         vpnGateError = ""
                         showPasteCsvDialog = false
-                        Toast.makeText(context, "Loaded ${list.size} VPNGate servers", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Loaded ${list.size} servers", Toast.LENGTH_SHORT).show()
                     }
-                    .onFailure { e ->
-                        Toast.makeText(context, e.message ?: "Invalid CSV", Toast.LENGTH_LONG).show()
-                    }
+                    .onFailure { e -> Toast.makeText(context, e.message ?: "Invalid CSV", Toast.LENGTH_LONG).show() }
             }
         )
     }
+}
 
-    needsOpenVpnFile?.let { savedFile ->
-        AlertDialog(
-            onDismissRequest = { needsOpenVpnFile = null },
-            containerColor = palette.surface,
-            title = { Text("OpenVPN App Needed", color = palette.ink, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "Saved profile to:\n$savedFile\n\nInstall the free, open-source OpenVPN for Android app to connect with 1 tap.",
-                    color = palette.muted,
-                    fontSize = 13.sp
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    needsOpenVpnFile = null
-                    onOpenExternalUrl(VpnGateEngine.OPENVPN_PLAY_URL)
-                }) { Text("Play Store", color = palette.gold, fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        needsOpenVpnFile = null
-                        onOpenExternalUrl(VpnGateEngine.OPENVPN_FDROID_URL)
-                    }) { Text("F-Droid", color = palette.ink) }
-                    TextButton(onClick = { needsOpenVpnFile = null }) { Text("Close", color = palette.muted) }
+@Composable
+private fun VpnGateNativeTab(
+    palette: DayPalette,
+    ovpnState: OvpnState,
+    ovpnStatusText: String,
+    ovpnActiveName: String,
+    ovpnActiveIp: String,
+    ovpnTraffic: Pair<Long, Long>,
+    ovpnError: String,
+    ovpnLog: String,
+    servers: List<VpnGateServer>,
+    cacheTime: Long,
+    mirrorUrl: String,
+    onMirrorChange: (String) -> Unit,
+    onFetch: () -> Unit,
+    onImportCsv: () -> Unit,
+    onOpenPasteCsv: () -> Unit,
+    loading: Boolean,
+    errorText: String,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    sortMode: VpnGateSort,
+    onSortChange: (VpnGateSort) -> Unit,
+    onConnectServer: (VpnGateServer) -> Unit,
+    onDisconnect: () -> Unit,
+    onCheckIp: () -> Unit
+) {
+    val filtered = remember(servers, searchQuery, sortMode) {
+        val q = searchQuery.trim().lowercase()
+        val matched = if (q.isEmpty()) servers else servers.filter {
+            it.countryLong.lowercase().contains(q) ||
+                it.countryShort.lowercase().contains(q) ||
+                it.ip.contains(q)
+        }
+        when (sortMode) {
+            VpnGateSort.SPEED -> matched.sortedByDescending { it.speedBps }
+            VpnGateSort.PING -> matched.sortedBy { it.pingMs }
+            VpnGateSort.COUNTRY -> matched.sortedBy { it.countryLong }
+        }
+    }
+
+    val isUp = ovpnState == OvpnState.CONNECTED
+    val isBusy = ovpnState == OvpnState.CONNECTING
+
+    Column(
+        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Active Connection Card
+        if (isUp || isBusy || ovpnState == OvpnState.ERROR) {
+            val accent = when (ovpnState) {
+                OvpnState.CONNECTED -> palette.success
+                OvpnState.ERROR -> palette.danger
+                else -> palette.gold
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = accent.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                ovpnActiveName.ifBlank { "OpenVPN" },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "$ovpnStatusText${if (ovpnActiveIp.isNotBlank()) " · $ovpnActiveIp" else ""}",
+                                fontSize = 11.sp,
+                                color = accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (isBusy) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, color = accent, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.danger.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, palette.danger),
+                            modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onDisconnect)
+                        ) {
+                            Text("Stop", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = palette.danger, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
+                        }
+                    }
+                    if (isUp) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Text("↓ ${formatBytes(ovpnTraffic.first)}", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
+                            Text("↑ ${formatBytes(ovpnTraffic.second)}", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.gold)
+                        }
+                    }
+                    if (ovpnError.isNotBlank()) {
+                        Text(ovpnError, fontSize = 10.5.sp, color = palette.danger, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    } else if (isBusy && ovpnLog.isNotBlank()) {
+                        Text(ovpnLog, fontSize = 10.sp, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
+        }
+
+        // Quick 1-Tap Action Row
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.gold,
+                modifier = Modifier
+                    .weight(1.3f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(enabled = servers.isNotEmpty()) {
+                        val best = servers.minByOrNull { if (it.pingMs in 1..200) it.pingMs else 9999 }
+                            ?: servers.maxByOrNull { it.speedBps }
+                        best?.let(onConnectServer)
+                    }
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 10.dp)
+                ) {
+                    Icon(Icons.Rounded.Bolt, null, tint = palette.onGold, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Quick Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.onGold)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onCheckIp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 10.dp)
+                ) {
+                    Icon(Icons.Rounded.Public, null, tint = palette.gold, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Check IP", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.ink)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = !loading, onClick = onFetch)
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    if (loading) CircularProgressIndicator(strokeWidth = 2.dp, color = palette.gold, modifier = Modifier.size(16.dp))
+                    else Icon(Icons.Rounded.Refresh, "Refresh", tint = palette.gold, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Compact info & honesty pill
+        Text(
+            "Built-in OpenVPN engine (zero external apps) · Auto-fixes VPNGate ciphers. Public volunteer relays: avoid for banking.",
+            fontSize = 10.sp,
+            color = palette.muted
         )
+
+        if (errorText.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = palette.danger.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(errorText, fontSize = 10.5.sp, color = palette.danger, modifier = Modifier.padding(8.dp))
+            }
+        }
+
+        // Search & Sort + CSV tools
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchChange,
+            leadingIcon = { Icon(Icons.Rounded.Search, null, tint = palette.muted, modifier = Modifier.size(18.dp)) },
+            placeholder = { Text("Search country or IP…", fontSize = 12.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VpnGateSort.entries.forEach { m ->
+                    val sel = sortMode == m
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (sel) palette.goldSoft else palette.surfaceElevated,
+                        border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
+                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable { onSortChange(m) }
+                    ) {
+                        Text(
+                            m.label,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) palette.gold else palette.muted,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.surfaceElevated,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onImportCsv)
+                ) {
+                    Text("+ CSV", fontSize = 10.5.sp, color = palette.ink, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.surfaceElevated,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onOpenPasteCsv)
+                ) {
+                    Text("Paste", fontSize = 10.5.sp, color = palette.ink, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                }
+            }
+            val stamp = if (cacheTime > 0L) SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(cacheTime)) else "seed"
+            Text("${filtered.size} · $stamp", fontSize = 10.sp, color = palette.muted)
+        }
+
+        // Server list (1-tap native connect!)
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            items(filtered, key = { it.ip }) { srv ->
+                val activeThis = ovpnActiveIp == srv.ip && (isUp || isBusy)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (activeThis) palette.success.copy(alpha = 0.12f) else palette.surfaceElevated,
+                    border = BorderStroke(1.dp, if (activeThis) palette.success else palette.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            if (activeThis) onDisconnect() else onConnectServer(srv)
+                        }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(srv.flagEmoji, fontSize = 24.sp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                srv.countryLong,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${srv.ip} · ${srv.numSessions} users · up ${srv.uptimeLabel}",
+                                fontSize = 10.5.sp,
+                                color = palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    String.format(Locale.US, "%.1f Mbps", srv.speedMbps),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.success
+                                )
+                                Text(
+                                    if (srv.pingMs >= 9999) "ping —" else "${srv.pingMs} ms",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (srv.pingMs <= 80) palette.success else palette.gold
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (activeThis) palette.danger.copy(alpha = 0.16f) else palette.goldSoft,
+                            border = BorderStroke(1.dp, if (activeThis) palette.danger else palette.gold)
+                        ) {
+                            Text(
+                                when {
+                                    activeThis && isUp -> "Stop"
+                                    activeThis && isBusy -> "Cancel"
+                                    else -> "Connect"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (activeThis) palette.danger else palette.gold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomOpenVpnTab(
+    palette: DayPalette,
+    profiles: List<OpenVpnProfile>,
+    ovpnState: OvpnState,
+    ovpnActiveName: String,
+    ovpnStatusText: String,
+    ovpnTraffic: Pair<Long, Long>,
+    ovpnError: String,
+    useOpenVpn3: Boolean,
+    onToggleOpenVpn3: (Boolean) -> Unit,
+    onImportFile: () -> Unit,
+    onOpenPaste: () -> Unit,
+    onConnect: (OpenVpnProfile) -> Unit,
+    onDisconnect: () -> Unit,
+    onDelete: (OpenVpnProfile) -> Unit,
+    onOpenShield: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Engine Toggle Card
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = palette.surfaceElevated,
+            border = BorderStroke(1.dp, palette.border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Built-in OpenVPN Core", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(false to "OpenVPN 2.x (VPNGate)", true to "OpenVPN 3 (Modern)").forEach { (isV3, label) ->
+                        val sel = useOpenVpn3 == isV3
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (sel) palette.goldSoft else palette.surface,
+                            border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable { onToggleOpenVpn3(isV3) }
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 11.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                color = if (sel) palette.gold else palette.muted,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Import / Paste buttons
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.gold,
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onImportFile)
+            ) {
+                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 11.dp)) {
+                    Icon(Icons.Rounded.FileOpen, null, tint = palette.onGold, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import .ovpn", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.onGold)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceElevated,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onOpenPaste)
+            ) {
+                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 11.dp)) {
+                    Icon(Icons.Rounded.ContentPaste, null, tint = palette.gold, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Paste .ovpn", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.gold)
+                }
+            }
+        }
+
+        if (ovpnError.isNotBlank()) {
+            Surface(shape = RoundedCornerShape(10.dp), color = palette.danger.copy(alpha = 0.12f), border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.5f)), modifier = Modifier.fillMaxWidth()) {
+                Text(ovpnError, fontSize = 11.sp, color = palette.danger, modifier = Modifier.padding(10.dp))
+            }
+        }
+
+        if (profiles.isEmpty()) {
+            Surface(shape = RoundedCornerShape(14.dp), color = palette.goldSoft, border = BorderStroke(1.dp, palette.border), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("No custom .ovpn profiles saved", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
+                    Text(
+                        "Import any OpenVPN config (Proton VPN free, Windscribe, Hide.me, or your own server). It runs natively inside Day VBrowser — zero external apps required. Or switch to VPNGate 1-Tap for instant free relays!",
+                        fontSize = 11.sp,
+                        color = palette.muted
+                    )
+                }
+            }
+        } else {
+            profiles.forEach { p ->
+                val connected = ovpnActiveName == p.name && (ovpnState == OvpnState.CONNECTED || ovpnState == OvpnState.CONNECTING)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (connected) palette.success.copy(alpha = 0.1f) else palette.surfaceElevated,
+                    border = BorderStroke(1.dp, if (connected) palette.success else palette.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(p.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                if (connected) "$ovpnStatusText · ↓${formatBytes(ovpnTraffic.first)} ↑${formatBytes(ovpnTraffic.second)}"
+                                else p.remoteHint.ifBlank { "OpenVPN profile" },
+                                fontSize = 11.sp,
+                                color = if (connected) palette.success else palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (connected) palette.danger.copy(alpha = 0.15f) else palette.goldSoft,
+                            border = BorderStroke(1.dp, if (connected) palette.danger else palette.gold),
+                            modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                if (connected) onDisconnect() else onConnect(p)
+                            }
+                        ) {
+                            Text(if (connected) "Stop" else "Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (connected) palette.danger else palette.gold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                        }
+                        IconButton(onClick = { onDelete(p) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Delete, "Delete", tint = palette.muted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Shortcut to DoH & Proxy
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = palette.surfaceElevated,
+            border = BorderStroke(1.dp, palette.border),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(onClick = onOpenShield)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(12.dp)) {
+                Icon(Icons.Rounded.Shield, null, tint = palette.gold)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("DNS-over-HTTPS & SOCKS5 Proxy", fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = palette.ink)
+                    Text("Pair with VPN to prevent DNS leaks", fontSize = 11.sp, color = palette.muted)
+                }
+            }
+        }
     }
 }
 
@@ -450,6 +984,7 @@ private fun WireGuardTabContent(
     onClearError: () -> Unit,
     onImportFile: () -> Unit,
     onOpenPaste: () -> Unit,
+    onGenerateTemplate: () -> Unit,
     onConnect: (WireGuardProfile) -> Unit,
     onDisconnect: () -> Unit,
     onDelete: (WireGuardProfile) -> Unit
@@ -457,12 +992,9 @@ private fun WireGuardTabContent(
     val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Active Tunnel Status Card
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = if (isUp) palette.success.copy(alpha = 0.12f) else palette.surfaceElevated,
@@ -470,11 +1002,7 @@ private fun WireGuardTabContent(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             if (isUp) (activeProfile?.name ?: "WireGuard Active") else "Built-in WireGuard Engine",
@@ -484,7 +1012,7 @@ private fun WireGuardTabContent(
                         )
                         Text(
                             if (isUp) (activeProfile?.endpoint?.ifBlank { "Tunnel encrypted" } ?: "Tunnel encrypted")
-                            else "Native Android VpnService · Runs directly inside Day VBrowser",
+                            else "Native Curve25519 VpnService · Fastest battery-friendly protocol",
                             fontSize = 11.sp,
                             color = palette.muted
                         )
@@ -498,13 +1026,7 @@ private fun WireGuardTabContent(
                             border = BorderStroke(1.dp, palette.danger),
                             modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onDisconnect)
                         ) {
-                            Text(
-                                "Disconnect",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.danger,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
+                            Text("Stop", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
                         }
                     }
                 }
@@ -517,52 +1039,34 @@ private fun WireGuardTabContent(
             }
         }
 
-        // Action Buttons
+        // Actions
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.gold,
-                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onImportFile)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 11.dp)
-                ) {
-                    Icon(Icons.Rounded.FileOpen, null, tint = palette.onGold, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Import .conf", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.onGold)
+            Surface(shape = RoundedCornerShape(12.dp), color = palette.gold, modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onImportFile)) {
+                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {
+                    Icon(Icons.Rounded.FileOpen, null, tint = palette.onGold, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Import", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.onGold)
                 }
             }
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.surfaceElevated,
-                border = BorderStroke(1.dp, palette.border),
-                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onOpenPaste)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 11.dp)
-                ) {
-                    Icon(Icons.Rounded.ContentPaste, null, tint = palette.gold, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Paste .conf", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.gold)
+            Surface(shape = RoundedCornerShape(12.dp), color = palette.surfaceElevated, border = BorderStroke(1.dp, palette.border), modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onOpenPaste)) {
+                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {
+                    Icon(Icons.Rounded.ContentPaste, null, tint = palette.gold, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Paste", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.ink)
+                }
+            }
+            Surface(shape = RoundedCornerShape(12.dp), color = palette.surfaceElevated, border = BorderStroke(1.dp, palette.border), modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onGenerateTemplate)) {
+                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {
+                    Icon(Icons.Rounded.Key, null, tint = palette.gold, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("New Key", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.ink)
                 }
             }
         }
 
         if (errorText.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.danger.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
+            Surface(shape = RoundedCornerShape(12.dp), color = palette.danger.copy(alpha = 0.12f), border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.5f)), modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Icon(Icons.Rounded.Warning, null, tint = palette.danger, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(errorText, fontSize = 11.sp, color = palette.danger, modifier = Modifier.weight(1f))
@@ -574,16 +1078,11 @@ private fun WireGuardTabContent(
         }
 
         if (profiles.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = palette.goldSoft,
-                border = BorderStroke(1.dp, palette.border),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Surface(shape = RoundedCornerShape(14.dp), color = palette.goldSoft, border = BorderStroke(1.dp, palette.border), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("No WireGuard profiles yet", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
+                    Text("Ready for any WireGuard .conf", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
                     Text(
-                        "Import or paste a free WireGuard .conf from Proton VPN (free tier), Cloudflare WARP, Mullvad, Oracle/AWS VPS, or your home router. Everything encrypts natively inside Day VBrowser.",
+                        "Tap New Key to generate a real Curve25519 template inside Day VBrowser, or import a .conf from Proton VPN (free), Mullvad, or your own VPS/router.",
                         fontSize = 11.sp,
                         color = palette.muted
                     )
@@ -599,38 +1098,20 @@ private fun WireGuardTabContent(
                     border = BorderStroke(1.dp, if (connected) palette.success else palette.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(profile.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                profile.endpoint.ifBlank { "WireGuard tunnel" },
-                                fontSize = 11.sp,
-                                color = palette.muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(profile.endpoint.ifBlank { "WireGuard tunnel" }, fontSize = 11.sp, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = if (connected) palette.danger.copy(alpha = 0.15f) else palette.goldSoft,
                             border = BorderStroke(1.dp, if (connected) palette.danger else palette.gold),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(enabled = !isBusy) {
-                                    if (connected) onDisconnect() else onConnect(profile)
-                                }
+                            modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = !isBusy) {
+                                if (connected) onDisconnect() else onConnect(profile)
+                            }
                         ) {
-                            Text(
-                                if (connected) "Stop" else "Connect",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (connected) palette.danger else palette.gold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
+                            Text(if (connected) "Stop" else "Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (connected) palette.danger else palette.gold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
                         }
                         IconButton(onClick = { onDelete(profile) }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Rounded.Delete, "Delete", tint = palette.muted, modifier = Modifier.size(18.dp))
@@ -643,381 +1124,74 @@ private fun WireGuardTabContent(
 }
 
 @Composable
-private fun VpnGateTabContent(
-    palette: DayPalette,
-    mirrorUrl: String,
-    onMirrorChange: (String) -> Unit,
-    onFetch: () -> Unit,
-    onImportCsv: () -> Unit,
-    onOpenPasteCsv: () -> Unit,
-    loading: Boolean,
-    errorText: String,
-    servers: List<VpnGateServer>,
-    cacheTime: Long,
-    searchQuery: String,
-    onSearchChange: (String) -> Unit,
-    sortMode: VpnGateSort,
-    onSortChange: (VpnGateSort) -> Unit,
-    launchingIp: String?,
-    onSelectServer: (VpnGateServer) -> Unit
-) {
-    val filtered = remember(servers, searchQuery, sortMode) {
-        val q = searchQuery.trim().lowercase()
-        val matched = if (q.isEmpty()) servers else servers.filter {
-            it.countryLong.lowercase().contains(q) ||
-                it.countryShort.lowercase().contains(q) ||
-                it.ip.contains(q) ||
-                it.hostName.lowercase().contains(q)
-        }
-        when (sortMode) {
-            VpnGateSort.SPEED -> matched.sortedByDescending { it.speedBps }
-            VpnGateSort.PING -> matched.sortedBy { it.pingMs }
-            VpnGateSort.COUNTRY -> matched.sortedBy { it.countryLong }
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        // Honest volunteer relay notice
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = palette.goldSoft,
-            border = BorderStroke(1.dp, palette.gold.copy(alpha = 0.45f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-            ) {
-                Icon(Icons.Rounded.Warning, null, tint = palette.gold, modifier = Modifier.size(16.dp))
-                Text(
-                    "VPNGate servers are public volunteer relays — avoid for banking or sensitive logins. Tap any server to open its .ovpn in OpenVPN.",
-                    fontSize = 10.5.sp,
-                    color = palette.ink
-                )
-            }
-        }
-
-        // Mirror URL + Fetch
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            OutlinedTextField(
-                value = mirrorUrl,
-                onValueChange = onMirrorChange,
-                label = { Text("VPNGate CSV / Mirror URL", fontSize = 11.sp) },
-                singleLine = true,
-                modifier = Modifier.weight(1f)
-            )
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.gold,
-                modifier = Modifier
-                    .height(52.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = !loading, onClick = onFetch)
-            ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
-                    if (loading) CircularProgressIndicator(strokeWidth = 2.dp, color = palette.onGold, modifier = Modifier.size(18.dp))
-                    else Icon(Icons.Rounded.Refresh, "Fetch", tint = palette.onGold)
-                }
-            }
-        }
-
-        // Fallback import buttons (crucial when ISP blocks vpngate.net)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = palette.surfaceElevated,
-                border = BorderStroke(1.dp, palette.border),
-                modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable(onClick = onImportCsv)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                ) {
-                    Icon(Icons.Rounded.FileOpen, null, tint = palette.gold, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Import CSV", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-                }
-            }
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = palette.surfaceElevated,
-                border = BorderStroke(1.dp, palette.border),
-                modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenPasteCsv)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                ) {
-                    Icon(Icons.Rounded.ContentPaste, null, tint = palette.gold, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Paste CSV", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-                }
-            }
-        }
-
-        if (errorText.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = palette.danger.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(errorText, fontSize = 11.sp, color = palette.danger, modifier = Modifier.padding(10.dp))
-            }
-        }
-
-        // Search & Sort row
-        if (servers.isNotEmpty()) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchChange,
-                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = palette.muted, modifier = Modifier.size(18.dp)) },
-                placeholder = { Text("Search country or IP…", fontSize = 12.sp) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    VpnGateSort.entries.forEach { m ->
-                        val sel = sortMode == m
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = if (sel) palette.goldSoft else palette.surfaceElevated,
-                            border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
-                            modifier = Modifier.clip(RoundedCornerShape(50)).clickable { onSortChange(m) }
-                        ) {
-                            Text(
-                                m.label,
-                                fontSize = 11.sp,
-                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                color = if (sel) palette.gold else palette.muted,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-                val stamp = if (cacheTime > 0L) {
-                    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(cacheTime))
-                } else ""
-                Text("${filtered.size} servers${if (stamp.isNotBlank()) " · $stamp" else ""}", fontSize = 10.5.sp, color = palette.muted)
-            }
-        }
-
-        // Server List
-        if (filtered.isEmpty()) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.fillMaxWidth().weight(1f)
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Rounded.Public, null, tint = palette.muted, modifier = Modifier.size(34.dp))
-                    Text(
-                        if (servers.isEmpty()) "Tap Fetch to load VPNGate relays\n(or import a CSV if blocked by ISP)"
-                        else "No servers match \"$searchQuery\"",
-                        fontSize = 12.sp,
-                        color = palette.muted,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                items(filtered, key = { it.ip }) { srv ->
-                    val busy = launchingIp == srv.ip
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.surfaceElevated,
-                        border = BorderStroke(1.dp, palette.border),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable(enabled = launchingIp == null) { onSelectServer(srv) }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Text(srv.flagEmoji, fontSize = 24.sp)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    srv.countryLong,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.5.sp,
-                                    color = palette.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    "${srv.ip} · ${srv.numSessions} sessions · up ${srv.uptimeLabel}",
-                                    fontSize = 10.5.sp,
-                                    color = palette.muted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        String.format(Locale.US, "%.1f Mbps", srv.speedMbps),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.success
-                                    )
-                                    Text(
-                                        if (srv.pingMs >= 9999) "ping —" else "${srv.pingMs} ms",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (srv.pingMs <= 80) palette.success else palette.gold
-                                    )
-                                }
-                            }
-                            if (busy) {
-                                CircularProgressIndicator(strokeWidth = 2.dp, color = palette.gold, modifier = Modifier.size(18.dp))
-                            } else {
-                                Icon(Icons.Rounded.OpenInNew, "Open in OpenVPN", tint = palette.gold, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun VpnEnginesInfoTab(
-    palette: DayPalette,
-    onOpenShield: () -> Unit
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        InfoRowCard(
-            palette = palette,
-            title = "1. WireGuard (Built-in)",
-            badge = "NATIVE",
-            body = "Runs directly inside Day VBrowser using the official wireguard-android VpnService engine (Apache 2.0). Modern ChaCha20 encryption, low battery drain, live Rx/Tx counters, and multi-profile switching."
-        )
-        InfoRowCard(
-            palette = palette,
-            title = "2. VPNGate Live Picker (OpenVPN Handoff)",
-            badge = "1-TAP",
-            body = "Parses live VPNGate CSV relays (or fallback mirrors / imported CSV), lets you sort by Speed, Ping, or Country, decodes the Base64 .ovpn profile, saves it to Downloads/DayVBrowser, and hands it straight to OpenVPN for Android or OpenVPN Connect."
-        )
-        InfoRowCard(
-            palette = palette,
-            title = "3. Why OpenVPN Uses Handoff",
-            badge = "CLEAN",
-            body = "Embedded OpenVPN (ics-openvpn) isn't published as a Maven AAR — bundling it requires compiling an OpenSSL/CMake NDK fork (+25 MB, GPLv2). Handing .ovpn files to OpenVPN for Android keeps Day VBrowser lean, safe, and easy to update."
-        )
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = palette.goldSoft,
-            border = BorderStroke(1.dp, palette.gold.copy(alpha = 0.5f)),
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(onClick = onOpenShield)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(14.dp)
-            ) {
-                Icon(Icons.Rounded.Shield, null, tint = palette.gold)
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("DoH & Custom Proxy (SOCKS5 / Orbot)", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.ink)
-                    Text("Open Day Shield to configure Cloudflare/AdGuard/Quad9 DoH or local proxy routing.", fontSize = 11.sp, color = palette.muted)
-                }
-                Icon(Icons.Rounded.Info, null, tint = palette.gold, modifier = Modifier.size(18.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun InfoRowCard(palette: DayPalette, title: String, badge: String, body: String) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surfaceElevated,
-        border = BorderStroke(1.dp, palette.border),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(title, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.ink, modifier = Modifier.weight(1f))
-                Surface(shape = RoundedCornerShape(6.dp), color = palette.goldSoft) {
-                    Text(badge, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = palette.gold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
-                }
-            }
-            Text(body, fontSize = 11.5.sp, color = palette.muted, lineHeight = 16.sp)
-        }
-    }
-}
-
-@Composable
 private fun PasteWireGuardDialog(
     palette: DayPalette,
+    initialName: String = "",
+    initialConfig: String = "",
     onDismiss: () -> Unit,
     onSave: (String, String) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
-    var configText by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf(initialName) }
+    var configText by remember { mutableStateOf(initialConfig) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.surface,
-        title = { Text("Paste WireGuard .conf", color = palette.ink, fontWeight = FontWeight.Bold) },
+        title = { Text("WireGuard .conf Profile", color = palette.ink, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Profile Name (e.g. Proton NL)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
                     value = configText,
                     onValueChange = { configText = it },
                     label = { Text("[Interface] ... [Peer] ...") },
                     minLines = 6,
                     maxLines = 10,
-                    textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
-        confirmButton = {
-            TextButton(onClick = { onSave(name, configText) }) {
-                Text("Save Profile", color = palette.gold, fontWeight = FontWeight.Bold)
+        confirmButton = { TextButton(onClick = { onSave(name, configText) }) { Text("Save", color = palette.gold, fontWeight = FontWeight.Bold) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) } }
+    )
+}
+
+@Composable
+private fun PasteOpenVpnDialog(
+    palette: DayPalette,
+    onDismiss: () -> Unit,
+    onSave: (String, String, String, String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var configText by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        title = { Text("Paste OpenVPN (.ovpn)", color = palette.ink, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("User (opt)") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = pass, onValueChange = { pass = it }, label = { Text("Pass (opt)") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
+                OutlinedTextField(
+                    value = configText,
+                    onValueChange = { configText = it },
+                    label = { Text("client / dev tun / remote ...") },
+                    minLines = 5,
+                    maxLines = 9,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) }
-        }
+        confirmButton = { TextButton(onClick = { onSave(name, configText, user, pass) }) { Text("Save", color = palette.gold, fontWeight = FontWeight.Bold) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) } }
     )
 }
 
@@ -1036,33 +1210,18 @@ private fun PasteCsvDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Paste raw output from vpngate.net/api/iphone/ or any mirror:", fontSize = 11.sp, color = palette.muted)
-                OutlinedTextField(
-                    value = raw,
-                    onValueChange = { raw = it },
-                    label = { Text("*vpn_servers ...") },
-                    minLines = 6,
-                    maxLines = 10,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                OutlinedTextField(value = raw, onValueChange = { raw = it }, label = { Text("*vpn_servers ...") }, minLines = 6, maxLines = 10, modifier = Modifier.fillMaxWidth())
             }
         },
-        confirmButton = {
-            TextButton(onClick = { onImport(raw) }) {
-                Text("Import", color = palette.gold, fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) }
-        }
+        confirmButton = { TextButton(onClick = { onImport(raw) }) { Text("Import", color = palette.gold, fontWeight = FontWeight.Bold) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) } }
     )
 }
 
 private fun readTextFromUri(context: Context, uri: Uri): Result<Pair<String, String>> = runCatching {
     var name = "profile"
     context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) {
-            name = c.getString(0)?.takeIf { it.isNotBlank() } ?: "profile"
-        }
+        if (c.moveToFirst()) name = c.getString(0)?.takeIf { it.isNotBlank() } ?: "profile"
     }
     val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
         ?: error("Unable to open file")

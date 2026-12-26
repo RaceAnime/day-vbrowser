@@ -12,9 +12,9 @@ data class DayPalette(
     val surface: Color,
     val surfaceElevated: Color,
     val border: Color,
-    val gold: Color,
-    val goldSoft: Color,
-    val goldDeep: Color,
+    val gold: Color,        // Primary accent: Electric Cyan / Ocean Cyan
+    val goldSoft: Color,    // Soft translucent accent tint
+    val goldDeep: Color,    // Deep secondary accent: Emerald Teal / Deep Sky
     val onGold: Color,
     val ink: Color,
     val muted: Color,
@@ -24,45 +24,45 @@ data class DayPalette(
 )
 
 object DayTheme {
-    // Default: Royal Gold Dark ("Great Love Sovereign" aesthetic)
+    // Default: Obsidian Cyber Cyan ("Day VBrowser" distinct identity)
     val RoyalDark = DayPalette(
         isDark = true,
         bgBrush = Brush.verticalGradient(
-            listOf(Color(0xFF0A0C12), Color(0xFF101420), Color(0xFF0B0D14))
+            listOf(Color(0xFF050A14), Color(0xFF0A1628), Color(0xFF060D19))
         ),
-        bg = Color(0xFF0B0D14),
-        surface = Color(0xFF141826),
-        surfaceElevated = Color(0xFF1B2033),
-        border = Color(0x40F5C563),
-        gold = Color(0xFFF5C563),
-        goldSoft = Color(0x28F5C563),
-        goldDeep = Color(0xFFD4AF37),
-        onGold = Color(0xFF1A1200),
-        ink = Color(0xFFF7F3E9),
-        muted = Color(0xFF9EA0AC),
-        success = Color(0xFF34D399),
-        danger = Color(0xFFF87171),
-        shieldPurple = Color(0xFFC084FC)
+        bg = Color(0xFF060D19),
+        surface = Color(0xFF0D192B),
+        surfaceElevated = Color(0xFF132238),
+        border = Color(0x3D22D3EE),
+        gold = Color(0xFF22D3EE),
+        goldSoft = Color(0x2422D3EE),
+        goldDeep = Color(0xFF10B981),
+        onGold = Color(0xFF03151F),
+        ink = Color(0xFFF1F5F9),
+        muted = Color(0xFF94A3B8),
+        success = Color(0xFF10B981),
+        danger = Color(0xFFFB7185),
+        shieldPurple = Color(0xFFA78BFA)
     )
 
-    // Champagne Parchment Light
+    // Light toggle: Arctic Frost Cyan
     val SovereignLight = DayPalette(
         isDark = false,
         bgBrush = Brush.verticalGradient(
-            listOf(Color(0xFFFCF8EE), Color(0xFFF7F1E1), Color(0xFFFDFBF5))
+            listOf(Color(0xFFF0F9FF), Color(0xFFE6F4FE), Color(0xFFF8FCFF))
         ),
-        bg = Color(0xFFFAF6EC),
+        bg = Color(0xFFF0F9FF),
         surface = Color(0xFFFFFFFF),
-        surfaceElevated = Color(0xFFF4ECDA),
-        border = Color(0x45B8860B),
-        gold = Color(0xFFB8860B),
-        goldSoft = Color(0x20B8860B),
-        goldDeep = Color(0xFF8C6200),
+        surfaceElevated = Color(0xFFE2F1FC),
+        border = Color(0x3B0284C7),
+        gold = Color(0xFF0284C7),
+        goldSoft = Color(0x1D0284C7),
+        goldDeep = Color(0xFF059669),
         onGold = Color.White,
-        ink = Color(0xFF1E1910),
-        muted = Color(0xFF706552),
+        ink = Color(0xFF0F172A),
+        muted = Color(0xFF475569),
         success = Color(0xFF059669),
-        danger = Color(0xFFDC2626),
+        danger = Color(0xFFE11D48),
         shieldPurple = Color(0xFF7C3AED)
     )
 
