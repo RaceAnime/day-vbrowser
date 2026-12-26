@@ -115,6 +115,7 @@ fun VpnHubSheet(
     val ovpnTraffic by OpenVpnManager.trafficBytes.collectAsState()
     val ovpnError by OpenVpnManager.lastError.collectAsState()
     val ovpnLog by OpenVpnManager.recentLog.collectAsState()
+    val ovpnLogLines by OpenVpnManager.logLines.collectAsState()
     val ovpnProfiles by OpenVpnManager.profiles.collectAsState()
     val useOvpn3 by OpenVpnManager.useOpenVpn3.collectAsState()
 
@@ -374,6 +375,7 @@ fun VpnHubSheet(
                     ovpnTraffic = ovpnTraffic,
                     ovpnError = ovpnError,
                     ovpnLog = ovpnLog,
+                    ovpnLogLines = ovpnLogLines,
                     servers = servers,
                     cacheTime = cacheTime,
                     mirrorUrl = mirrorUrl,
@@ -513,6 +515,7 @@ private fun VpnGateNativeTab(
     ovpnTraffic: Pair<Long, Long>,
     ovpnError: String,
     ovpnLog: String,
+    ovpnLogLines: List<String>,
     servers: List<VpnGateServer>,
     cacheTime: Long,
     mirrorUrl: String,
@@ -546,6 +549,7 @@ private fun VpnGateNativeTab(
 
     val isUp = ovpnState == OvpnState.CONNECTED
     val isBusy = ovpnState == OvpnState.CONNECTING
+    var showLogs by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxWidth().fillMaxHeight(),
@@ -610,11 +614,48 @@ private fun VpnGateNativeTab(
                     } else if (isBusy && ovpnLog.isNotBlank()) {
                         Text(ovpnLog, fontSize = 10.sp, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (showLogs) "Hide Log" else "View Log (${ovpnLogLines.size})",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.gold,
+                            modifier = Modifier.clickable { showLogs = !showLogs }
+                        )
+                        if (ovpnState == OvpnState.ERROR || isBusy) {
+                            Text(
+                                "Try Next Server →",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.success,
+                                modifier = Modifier.clickable {
+                                    val pool = filtered.ifEmpty { servers }
+                                    val idx = pool.indexOfFirst { it.ip == ovpnActiveIp }
+                                    val next = pool.getOrNull((idx + 1) % pool.size.coerceAtLeast(1))
+                                    next?.let(onConnectServer)
+                                }
+                            )
+                        }
+                    }
+                    if (showLogs && ovpnLogLines.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = palette.bg,
+                            border = BorderStroke(0.5.dp, palette.border),
+                            modifier = Modifier.fillMaxWidth().height(120.dp)
+                        ) {
+                            Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(8.dp)) {
+                                ovpnLogLines.takeLast(30).forEach { line ->
+                                    Text(line, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, color = palette.ink, lineHeight = 12.sp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Quick 1-Tap Action Row
+        // Quick 1-Tap Action Row (prefers low-load, low-ping relays instead of maxed-out 200-user servers!)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -623,7 +664,8 @@ private fun VpnGateNativeTab(
                     .weight(1.3f)
                     .clip(RoundedCornerShape(12.dp))
                     .clickable(enabled = servers.isNotEmpty()) {
-                        val best = servers.minByOrNull { if (it.pingMs in 1..200) it.pingMs else 9999 }
+                        val lowLoad = servers.filter { it.numSessions in 1..110 && it.pingMs in 1..150 }
+                        val best = (lowLoad.ifEmpty { servers }).minByOrNull { it.pingMs }
                             ?: servers.maxByOrNull { it.speedBps }
                         best?.let(onConnectServer)
                     }

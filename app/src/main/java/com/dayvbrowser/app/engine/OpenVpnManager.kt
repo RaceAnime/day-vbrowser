@@ -9,6 +9,7 @@ import android.os.Build
 import de.blinkt.openvpn.VpnProfile
 import de.blinkt.openvpn.core.ConfigParser
 import de.blinkt.openvpn.core.ConnectionStatus
+import de.blinkt.openvpn.core.LogItem
 import de.blinkt.openvpn.core.OpenVPNService
 import de.blinkt.openvpn.core.ProfileManager
 import de.blinkt.openvpn.core.VpnStatus
@@ -41,7 +42,7 @@ data class OpenVpnProfile(
     val addedAt: Long = System.currentTimeMillis()
 )
 
-object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
+object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener, VpnStatus.LogListener {
     private const val PREFS_NAME = "day_browser_vpn"
     private const val KEY_OVPN_PROFILES = "ovpn_profiles_json"
     private const val KEY_USE_OVPN3 = "ovpn_use_v3"
@@ -77,9 +78,13 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
     private val _recentLog = MutableStateFlow("")
     val recentLog: StateFlow<String> = _recentLog.asStateFlow()
 
+    private val _logLines = MutableStateFlow<List<String>>(emptyList())
+    val logLines: StateFlow<List<String>> = _logLines.asStateFlow()
+
     private val _useOpenVpn3 = MutableStateFlow(false)
     val useOpenVpn3: StateFlow<Boolean> = _useOpenVpn3.asStateFlow()
 
+    private var appContextRef: Context? = null
     private var listenersAttached = false
     private var loaded = false
 
@@ -87,20 +92,27 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun ensureLoaded(context: Context) {
-        ensureNotificationChannels(context.applicationContext)
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        ensureNotificationChannels(appCtx)
         if (!listenersAttached) {
             listenersAttached = true
             runCatching {
                 VpnStatus.addStateListener(this)
                 VpnStatus.addByteCountListener(this)
+                VpnStatus.addLogListener(this)
             }
         }
         if (!loaded) {
             loaded = true
-            val p = prefs(context)
-            _profiles.value = loadProfiles(context)
+            val p = prefs(appCtx)
+            _profiles.value = loadProfiles(appCtx)
             _useOpenVpn3.value = p.getBoolean(KEY_USE_OVPN3, false)
         }
+    }
+
+    fun clearLogs() {
+        _logLines.value = emptyList()
     }
 
     /**
@@ -195,6 +207,7 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
         ensureNotificationChannels(appCtx)
 
         _lastError.value = ""
+        _logLines.value = listOf("Starting $displayName${if (serverIp.isNotBlank()) " ($serverIp)" else ""}…")
         _recentLog.value = "Preparing OpenVPN tunnel…"
         _activeName.value = displayName
         _activeIp.value = serverIp
@@ -217,27 +230,43 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
             }
             val result = runCatching {
                 val sanitized = sanitizeOvpnConfig(configText)
+                val hasAuthUserPass = sanitized.lineSequence().any {
+                    it.trim().startsWith("auth-user-pass", ignoreCase = true)
+                }
                 val cp = ConfigParser()
                 cp.parseConfig(java.io.StringReader(sanitized))
                 val vp = cp.convertProfile()
                 vp.mName = displayName
+                // VPNGate / SoftEther legacy OpenSSL 3 compatibility:
+                if (sanitized.contains("AES-128-CBC", ignoreCase = true) ||
+                    sanitized.contains("auth SHA1", ignoreCase = true)
+                ) {
+                    vp.mUseLegacyProvider = true
+                    if (vp.mTlSCertProfile.isNullOrBlank()) vp.mTlSCertProfile = "insecure"
+                    if (vp.mCompatMode == 0) vp.mCompatMode = 20400
+                    if (vp.mDataCiphers.isNullOrBlank()) vp.mDataCiphers = "AES-128-CBC"
+                    if (vp.mCipher.isNullOrBlank()) vp.mCipher = "AES-128-CBC"
+                }
                 val checkRes = vp.checkProfile(appCtx, _useOpenVpn3.value)
                 if (checkRes != de.blinkt.openvpn.R.string.no_error_found) {
                     error(appCtx.getString(checkRes))
                 }
                 vp.mProfileCreator = appCtx.packageName
-                if (username.isNotBlank()) vp.mUsername = username
-                if (password.isNotBlank()) vp.mPassword = password
+                if (hasAuthUserPass) {
+                    if (username.isNotBlank()) vp.mUsername = username
+                    if (password.isNotBlank()) vp.mPassword = password
+                }
                 VpnProfile.mDoUseOpenVPN3 = _useOpenVpn3.value
                 ProfileManager.setTemporaryProfile(appCtx, vp)
 
                 // CRITICAL FIX for Android 8-16: FleetVPN's OpenVPNService.showNotification() skips
-                // startForeground() until LEVEL_CONNECTED. Calling startForegroundService() triggers
-                // ForegroundServiceDidNotStartInTimeException after 5s. Using startService() while
-                // our app is in the foreground lets OpenVPN connect cleanly, and OpenVPNService
-                // promotes itself to foreground automatically upon LEVEL_CONNECTED.
-                val startIntent = vp.getStartServiceIntent(appCtx, "DayVBrowser", true)
-                appCtx.startService(startIntent)
+                // startForeground() until LEVEL_CONNECTED. Calling startService() on Main while our
+                // app is foreground avoids ForegroundServiceDidNotStartInTimeException, and the
+                // service promotes itself to foreground automatically upon LEVEL_CONNECTED.
+                withContext(Dispatchers.Main) {
+                    val startIntent = vp.getStartServiceIntent(appCtx, "DayVBrowser", true)
+                    appCtx.startService(startIntent)
+                }
                 Unit
             }.onFailure { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() } ?: "Failed to start OpenVPN engine"
@@ -334,13 +363,9 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
             }
             if (low.startsWith("data-ciphers ") || low.startsWith("ncp-ciphers ")) {
                 hasDataCiphers = true
-                val ciphers = t.substringAfter(' ').trim()
-                val merged = if (ciphers.contains("AES-128-CBC", ignoreCase = true)) {
-                    ciphers
-                } else {
-                    "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC:$ciphers"
-                }
-                out.add("data-ciphers $merged")
+                // Preserve exact server-declared data-ciphers (e.g. AES-128-CBC for VPNGate SoftEther).
+                // Overwriting with GCM-first breaks negotiation on older SoftEther relays!
+                out.add("data-ciphers " + t.substringAfter(' ').trim())
                 continue
             }
             if (low.startsWith("cipher ")) {
@@ -359,18 +384,22 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
             out.add(t)
         }
 
-        // Inject modern OpenVPN 2.6 compatibility directives for legacy VPNGate relays
+        // Only inject fallback data-ciphers when the original config omitted data-ciphers completely.
         if (!hasDataCiphers) {
-            out.add(0, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC")
+            if (usesAes128Cbc) {
+                out.add(0, "data-ciphers AES-128-CBC")
+            } else {
+                out.add(0, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC")
+            }
         }
-        if (!hasFallback && (usesAes128Cbc || !hasCipher)) {
+        if (!hasFallback && usesAes128Cbc) {
             out.add(0, "data-ciphers-fallback AES-128-CBC")
         }
         if (!hasAuth && usesAes128Cbc) {
             out.add(0, "auth SHA1")
         }
-        if (!hasConnectTimeout) out.add(0, "connect-timeout 12")
-        if (!hasConnectRetryMax) out.add(0, "connect-retry-max 3")
+        if (!hasConnectTimeout) out.add(0, "connect-timeout 15")
+        if (!hasConnectRetryMax) out.add(0, "connect-retry-max 2")
 
         return out.joinToString("\n")
     }
@@ -443,6 +472,16 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener {
 
     override fun updateByteCount(inBytes: Long, outBytes: Long, diffIn: Long, diffOut: Long) {
         _trafficBytes.value = inBytes.coerceAtLeast(0L) to outBytes.coerceAtLeast(0L)
+    }
+
+    override fun newLog(logItem: LogItem?) {
+        val ctx = appContextRef ?: return
+        val msg = runCatching { logItem?.getString(ctx) }.getOrNull()?.trim().orEmpty()
+        if (msg.isBlank()) return
+        val short = msg.take(160)
+        _recentLog.value = short
+        val updated = (_logLines.value + short).takeLast(40)
+        _logLines.value = updated
     }
 
     private fun loadProfiles(context: Context): List<OpenVpnProfile> {
