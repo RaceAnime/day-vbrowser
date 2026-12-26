@@ -229,9 +229,16 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener, Vp
                 runCatching { WireGuardManager.disconnectSync(appCtx) }
             }
             val result = runCatching {
-                val sanitized = sanitizeOvpnConfig(configText)
+                var sanitized = sanitizeOvpnConfig(configText)
                 val hasAuthUserPass = sanitized.lineSequence().any {
                     it.trim().startsWith("auth-user-pass", ignoreCase = true)
+                }
+                // CRITICAL VPNGATE FIX:
+                // VPNGate's raw .ovpn omits `auth-user-pass`, so OpenVPN sent auth_user_pass_file=[UNDEF]
+                // and SoftEther replied AUTH_FAILED right after PUSH_REQUEST. Adding `auth-user-pass`
+                // makes ConfigParser select TYPE_USERPASS_CERTIFICATES and send `vpn` / `vpn`.
+                if (username.isNotBlank() && !hasAuthUserPass) {
+                    sanitized = "auth-user-pass\n$sanitized"
                 }
                 val cp = ConfigParser()
                 cp.parseConfig(java.io.StringReader(sanitized))
@@ -252,10 +259,8 @@ object OpenVpnManager : VpnStatus.StateListener, VpnStatus.ByteCountListener, Vp
                     error(appCtx.getString(checkRes))
                 }
                 vp.mProfileCreator = appCtx.packageName
-                if (hasAuthUserPass) {
-                    if (username.isNotBlank()) vp.mUsername = username
-                    if (password.isNotBlank()) vp.mPassword = password
-                }
+                if (username.isNotBlank()) vp.mUsername = username
+                if (password.isNotBlank()) vp.mPassword = password
                 VpnProfile.mDoUseOpenVPN3 = _useOpenVpn3.value
                 ProfileManager.setTemporaryProfile(appCtx, vp)
 

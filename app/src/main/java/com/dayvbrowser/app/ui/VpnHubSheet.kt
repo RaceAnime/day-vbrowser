@@ -645,7 +645,7 @@ private fun VpnGateNativeTab(
                             modifier = Modifier.fillMaxWidth().height(120.dp)
                         ) {
                             Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(8.dp)) {
-                                ovpnLogLines.takeLast(30).forEach { line ->
+                                ovpnLogLines.takeLast(25).reversed().forEach { line ->
                                     Text(line, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, color = palette.ink, lineHeight = 12.sp)
                                 }
                             }
