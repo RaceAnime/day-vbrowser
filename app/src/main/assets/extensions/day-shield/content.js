@@ -1,0 +1,292 @@
+// Day Shield content script v1.3.0: cookie hider + thumbnails + fetch/XHR hook + deep pre-play scanner
+(function () {
+  if (window.__dayShieldLoaded__) {
+    // Allow re-injection from Rescan to trigger a fresh scan immediately
+    if (typeof window.__dayShieldRescan__ === "function") window.__dayShieldRescan__();
+    return;
+  }
+  window.__dayShieldLoaded__ = true;
+
+  const COOKIE_CSS = `
+    #onetrust-consent-sdk, .onetrust-pc-dark-filter,
+    #CybotCookiebotDialog, #CybotCookiebotDialogBodyUnderlay,
+    .qc-cmp2-container, #usercentrics-root,
+    .cc-window, .cc-banner, .cookie-consent, .cookie-banner,
+    #cookie-notice, #cookie-law-info-bar, #cookiebanner,
+    .gdpr-banner, .cmp-container, [id*="sp_message_container_"] {
+      display: none !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
+  `;
+
+  const sentUrls = new Set();
+
+  function injectCookieHider() {
+    try {
+      if (document.getElementById("__day_shield_css__")) return;
+      const style = document.createElement("style");
+      style.id = "__day_shield_css__";
+      style.textContent = COOKIE_CSS;
+      (document.head || document.documentElement).appendChild(style);
+    } catch (_) {}
+  }
+
+  function cleanTitle() {
+    return (document.title || "").replace(/\s*-\s*YouTube$/i, "").trim();
+  }
+
+  function findPageThumbnail() {
+    try {
+      // 1. OpenGraph / Twitter / link image_src
+      const meta = document.querySelector(
+        'meta[property="og:image:secure_url"], meta[property="og:image"], meta[name="twitter:image"], meta[name="twitter:image:src"], link[rel="image_src"]'
+      );
+      const fromMeta = meta && (meta.getAttribute("content") || meta.getAttribute("href"));
+      if (fromMeta && /^https?:\/\//i.test(fromMeta)) return fromMeta;
+
+      // 2. <video poster="...">
+      const vid = document.querySelector("video[poster]");
+      if (vid) {
+        const p = vid.getAttribute("poster");
+        if (p) return new URL(p, location.href).href;
+      }
+
+      // 3. JSON-LD thumbnailUrl
+      const lds = document.querySelectorAll('script[type="application/ld+json"]');
+      for (const sc of lds) {
+        const m = (sc.textContent || "").match(/"thumbnailUrl"\s*:\s*(?:\[\s*)?"(https?:[^"]+)"/);
+        if (m && m[1]) return m[1].replace(/\\\//g, "/");
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function sendPageMeta() {
+    try {
+      const thumb = findPageThumbnail();
+      browser.runtime.sendMessage({
+        type: "page_meta",
+        page: location.href,
+        title: cleanTitle(),
+        thumb: thumb
+      }).catch(() => {});
+      return thumb;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function emitMedia(rawUrl, mime, label, size, thumbOverride) {
+    if (!rawUrl || typeof rawUrl !== "string") return;
+    const url = rawUrl.trim();
+    if (!/^https?:\/\//i.test(url)) return;
+    if (sentUrls.has(url)) return;
+    if (sentUrls.size > 400) sentUrls.clear();
+    sentUrls.add(url);
+    try {
+      browser.runtime.sendMessage({
+        type: "dom_media",
+        url: url,
+        mime: mime || "",
+        label: label || "",
+        size: Number(size) || -1,
+        page: location.href,
+        title: cleanTitle(),
+        thumb: thumbOverride || findPageThumbnail()
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  function unescapeJsonUrl(s) {
+    return s
+      .replace(/\\\//g, "/")
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\u003d/gi, "=")
+      .replace(/\\u002f/gi, "/")
+      .replace(/&amp;/g, "&");
+  }
+
+  // Inject lightweight page-context fetch/XHR listener to catch dynamic SPA playlists before Play!
+  function injectNetworkHook() {
+    try {
+      if (document.getElementById("__day_shield_hook__")) return;
+      const sc = document.createElement("script");
+      sc.id = "__day_shield_hook__";
+      sc.textContent = `(function(){
+        if(window.__dsHooked) return; window.__dsHooked = true;
+        var re = /\\.(m3u8|mpd|mp4|webm|mp3|m4a)(\\?|#|$)|\\/videoplayback/i;
+        function post(u){
+          if(typeof u === 'string' && re.test(u)){
+            try{ window.postMessage({__dsMedia: u}, '*'); }catch(e){}
+          }
+        }
+        var origFetch = window.fetch;
+        if(origFetch){
+          window.fetch = function(input){
+            try{ post(typeof input === 'string' ? input : (input && input.url)); }catch(e){}
+            return origFetch.apply(this, arguments);
+          };
+        }
+        var origOpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function(m, u){
+          try{ post(typeof u === 'string' ? u : (u && u.toString())); }catch(e){}
+          return origOpen.apply(this, arguments);
+        };
+      })();`;
+      (document.head || document.documentElement).appendChild(sc);
+      sc.remove();
+    } catch (_) {}
+  }
+
+  window.addEventListener("message", (ev) => {
+    try {
+      if (ev && ev.data && typeof ev.data.__dsMedia === "string") {
+        emitMedia(ev.data.__dsMedia, "", "", -1, "");
+      }
+    } catch (_) {}
+  });
+
+  function scanMediaTags() {
+    const els = document.querySelectorAll("video, audio, video source, audio source");
+    for (const el of els) {
+      const poster = el.getAttribute("poster") || "";
+      const absPoster = poster ? (function () { try { return new URL(poster, location.href).href; } catch (_) { return ""; } })() : "";
+      const attrs = [
+        el.currentSrc, el.getAttribute("src"), el.getAttribute("data-src"),
+        el.getAttribute("data-video-url"), el.getAttribute("data-mp4"), el.getAttribute("data-hls")
+      ];
+      for (const a of attrs) {
+        if (a && /^https?:\/\//i.test(a)) {
+          emitMedia(a, el.getAttribute("type") || (el.tagName.toLowerCase().includes("audio") ? "audio/*" : "video/*"), "", -1, absPoster);
+        }
+      }
+    }
+  }
+
+  function scanMetaAndLdJson() {
+    const metas = document.querySelectorAll(
+      'meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]'
+    );
+    for (const m of metas) {
+      const c = m.getAttribute("content");
+      if (c && /^https?:\/\//i.test(c)) emitMedia(c, "video/mp4", "Meta Video", -1, "");
+    }
+    const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+    for (const sc of ldScripts) {
+      const txt = sc.textContent || "";
+      if (!txt) continue;
+      const matches = txt.match(/"contentUrl"\s*:\s*"([^"]+)"/g) || [];
+      for (const hit of matches) {
+        const u = unescapeJsonUrl(hit.replace(/"contentUrl"\s*:\s*"/, "").replace(/"$/, ""));
+        emitMedia(u, "", "Page Video", -1, "");
+      }
+    }
+  }
+
+  function scanScripts() {
+    const STREAM_RE = /https?:\\?\/\\?\/[^\s"'<>\\)]+?\.(?:m3u8|mpd|mp4|m4v|webm|mp3|m4a)(?:\?[^\s"'<>\\)]*)?/gi;
+    const scripts = document.querySelectorAll("script:not([src])");
+    for (const sc of scripts) {
+      const txt = sc.textContent || "";
+      if (txt.length < 20 || txt.length > 2000000) continue;
+
+      if (txt.includes("streamingData") && txt.includes('"formats"')) {
+        try {
+          const idx = txt.indexOf("ytInitialPlayerResponse");
+          const jsonStart = idx >= 0 ? txt.indexOf("{", idx) : -1;
+          if (jsonStart >= 0) {
+            const sub = txt.slice(jsonStart);
+            const fmtUrlRe = /"url"\s*:\s*"(https:[^"]+videoplayback[^"]+)"[^}]{0,350}/g;
+            let fm;
+            while ((fm = fmtUrlRe.exec(sub)) !== null) {
+              const rawU = unescapeJsonUrl(fm[1]);
+              const chunk = fm[0];
+              const qm = chunk.match(/"qualityLabel"\s*:\s*"([^"]+)"/);
+              const mm = chunk.match(/"mimeType"\s*:\s*"([^";]+)/);
+              const cm = chunk.match(/"contentLength"\s*:\s*"(\d+)"/);
+              const mime = mm ? unescapeJsonUrl(mm[1]) : "";
+              const label = qm ? `${qm[1]} ${mime.includes("audio") ? "Audio" : mime.includes("webm") ? "WebM" : "MP4"}` : (mime.includes("audio") ? "Audio" : "Video");
+              emitMedia(rawU, mime, label, cm ? parseInt(cm[1], 10) : -1, "");
+            }
+          }
+        } catch (_) {}
+      }
+
+      const normalized = unescapeJsonUrl(txt);
+      let m, count = 0;
+      STREAM_RE.lastIndex = 0;
+      while ((m = STREAM_RE.exec(normalized)) !== null && count < 40) {
+        count++;
+        const hit = m[0].replace(/[),.;]+$/, "");
+        if (!/doubleclick|googlesyndication|adserver|analytics/i.test(hit)) {
+          emitMedia(hit, "", "", -1, "");
+        }
+      }
+    }
+  }
+
+  function scanPerformanceEntries() {
+    try {
+      const entries = performance.getEntriesByType("resource") || [];
+      for (const e of entries) {
+        const u = e.name || "";
+        if (/\.(m3u8|mpd|mp4|webm|mp3|m4a|ogg|wav|flac)(\?|#|$)/i.test(u) || u.includes("/videoplayback")) {
+          emitMedia(u, "", "", e.transferSize > 0 ? e.transferSize : -1, "");
+        }
+      }
+    } catch (_) {}
+  }
+
+  function runFullScan() {
+    sendPageMeta();
+    try { scanMediaTags(); } catch (_) {}
+    try { scanMetaAndLdJson(); } catch (_) {}
+    try { scanScripts(); } catch (_) {}
+    try { scanPerformanceEntries(); } catch (_) {}
+  }
+
+  window.__dayShieldRescan__ = () => {
+    sentUrls.clear();
+    runFullScan();
+  };
+
+  let enabled = true;
+  let lastHref = location.href;
+
+  try {
+    browser.runtime.sendMessage({ type: "get_config" }).then((cfg) => {
+      if (cfg && cfg.cookieBlockerEnabled) injectCookieHider();
+      if (cfg && cfg.mediaGrabberEnabled === false) { enabled = false; return; }
+      injectNetworkHook();
+      runFullScan();
+      setTimeout(runFullScan, 1000);
+      setTimeout(runFullScan, 3000);
+      const obs = new MutationObserver(() => {
+        if (!enabled) return;
+        if (location.href !== lastHref) {
+          lastHref = location.href;
+          sentUrls.clear();
+          setTimeout(runFullScan, 700);
+        } else {
+          scanMediaTags();
+        }
+      });
+      obs.observe(document.documentElement || document, { childList: true, subtree: true });
+    }).catch(() => {
+      injectNetworkHook();
+      runFullScan();
+    });
+  } catch (_) {}
+
+  document.addEventListener("DOMContentLoaded", () => { if (enabled) runFullScan(); }, { passive: true });
+  window.addEventListener("load", () => { if (enabled) runFullScan(); }, { passive: true });
+
+  try {
+    browser.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.type === "rescan_media") {
+        window.__dayShieldRescan__();
+      }
+    });
+  } catch (_) {}
+})();

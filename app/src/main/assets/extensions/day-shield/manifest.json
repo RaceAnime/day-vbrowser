@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "Day Shield & Media Grabber",
+  "version": "1.0.0",
+  "description": "Built-in ad/tracker blocker, cookie suppressor, and real-time media stream grabber for Day VBrowser.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "day-shield@dayvbrowser.app",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "webRequest",
+    "webRequestBlocking",
+    "tabs",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
