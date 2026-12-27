@@ -541,7 +541,7 @@ private fun DayVBrowserRoot(
                 val link = element.linkUri?.takeIf { it.isNotBlank() }
                 val src = element.srcUri?.takeIf { it.isNotBlank() }
                 val txt = element.textContent?.takeIf { it.isNotBlank() }
-                val lt = element.linkText?.takeIf { it.isNotBlank() }
+                val lt = if (!link.isNullOrBlank()) txt else null
                 // Open rich context sheet on ANY link, image, video, audio, or element
                 contextTarget = ContextMenuTarget(
                     type = element.type,
