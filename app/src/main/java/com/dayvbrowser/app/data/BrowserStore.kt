@@ -68,11 +68,26 @@ data class GrabbedMedia(
     val tabId: Int = -1,
     val audioUrl: String = "",
     val audioMime: String = "",
+    val category: String = "", // "video", "audio", "image", "file"
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val isHls: Boolean get() = url.contains(".m3u8", ignoreCase = true) || mime.contains("mpegurl", ignoreCase = true)
     val isDash: Boolean get() = url.contains(".mpd", ignoreCase = true) || mime.contains("dash", ignoreCase = true)
-    val isAudio: Boolean get() = mime.startsWith("audio/") || Regex("\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    val isImage: Boolean
+        get() = category == "image" ||
+            mime.startsWith("image/", ignoreCase = true) ||
+            Regex("\\.(jpe?g|png|webp|gif|svg|avif|bmp|tiff?|heic)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    val isAudio: Boolean
+        get() = category == "audio" ||
+            mime.startsWith("audio/", ignoreCase = true) ||
+            Regex("\\.(mp3|m4a|aac|ogg|oga|opus|wav|flac)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    val isVideo: Boolean
+        get() = category == "video" ||
+            isHls || isDash ||
+            mime.startsWith("video/", ignoreCase = true) ||
+            Regex("\\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    val isStreamable: Boolean get() = isVideo || isAudio
+    val isFile: Boolean get() = category == "file" || (!isStreamable && !isImage)
     val isPreview: Boolean get() = qualityLabel.contains("preview", true) || url.contains("preview", true)
     val rankScore: Int
         get() {
@@ -80,6 +95,10 @@ data class GrabbedMedia(
             if (isPreview) s -= 500
             if (isHls && qualityLabel.contains("Master", true)) s += 1200
             else if (isHls) s += 900
+            else if (isVideo) s += 400
+            else if (isAudio) s += 300
+            else if (isFile) s += 200
+            else if (isImage) s += 100
             if (qualityLabel.contains("2160p") || qualityLabel.contains("4K")) s += 800
             else if (qualityLabel.contains("1440p")) s += 700
             else if (qualityLabel.contains("1080p")) s += 600
@@ -88,26 +107,50 @@ data class GrabbedMedia(
             else if (qualityLabel.contains("360p")) s += 250
             if (sizeBytes > 10 * 1024 * 1024L) s += 120
             else if (sizeBytes > 1024 * 1024L) s += 60
-            if (isAudio) s += 100
             return s
         }
     val displayName: String
         get() {
             val fromPath = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
-            if (fromPath.isNotBlank() && fromPath.contains('.') && !fromPath.equals("videoplayback", true) && fromPath.length <= 64) {
+            if (fromPath.isNotBlank() && fromPath.contains('.') && !fromPath.equals("videoplayback", true) && fromPath.length <= 72) {
                 return fromPath
             }
             val safeTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim().take(42)
             val qShort = qualityLabel.substringBefore(' ').replace(Regex("[^A-Za-z0-9]"), "").take(10)
             val ext = when {
                 isHls -> "ts"
+                isImage && mime.contains("png", true) -> "png"
+                isImage && mime.contains("webp", true) -> "webp"
+                isImage && mime.contains("gif", true) -> "gif"
+                isImage && mime.contains("svg", true) -> "svg"
+                isImage -> "jpg"
+                isFile -> when {
+                    mime.contains("pdf", true) -> "pdf"
+                    mime.contains("zip", true) -> "zip"
+                    mime.contains("android.package", true) -> "apk"
+                    mime.contains("epub", true) -> "epub"
+                    mime.contains("json", true) -> "json"
+                    mime.contains("csv", true) -> "csv"
+                    mime.contains("plain", true) -> "txt"
+                    mime.contains("html", true) -> "html"
+                    mime.contains("xml", true) -> "xml"
+                    mime.contains("torrent", true) -> "torrent"
+                    mime.contains("openvpn", true) -> "ovpn"
+                    else -> "bin"
+                }
                 mime.contains("webm", ignoreCase = true) -> "webm"
                 isAudio && mime.contains("mp4", ignoreCase = true) -> "m4a"
                 isAudio -> "mp3"
                 else -> "mp4"
             }
-            val tagPart = if (qShort.isNotBlank() && (qShort.contains('p') || qShort.contains('k'))) " [$qShort]" else ""
-            return if (safeTitle.isNotEmpty()) "$safeTitle$tagPart.$ext" else "media_${detectedAt % 100000}$tagPart.$ext"
+            val tagPart = if (isStreamable && qShort.isNotBlank() && (qShort.contains('p') || qShort.contains('k'))) " [$qShort]" else ""
+            val fallbackPrefix = when {
+                isImage -> "image"
+                isFile -> "file"
+                isAudio -> "audio"
+                else -> "media"
+            }
+            return if (safeTitle.isNotEmpty()) "$safeTitle$tagPart.$ext" else "${fallbackPrefix}_${detectedAt % 100000}$tagPart.$ext"
         }
 }
 

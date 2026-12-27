@@ -293,7 +293,8 @@ object DayGeckoEngine {
                         origin = json.optString("origin"),
                         cookie = json.optString("cookie"),
                         thumbnailUrl = json.optString("thumb"),
-                        tabId = json.optInt("tabId", -1)
+                        tabId = json.optInt("tabId", -1),
+                        category = json.optString("category")
                     )
                     mergeMediaEntries(listOf(entry))
                     // Auto-expand HLS master playlists into real qualities (1080p/720p/480p) + runtime duration!
@@ -335,7 +336,8 @@ object DayGeckoEngine {
                         durationSec = if (entry.durationSec > 0L) entry.durationSec else prev.durationSec,
                         bandwidthBps = if (entry.bandwidthBps > 0L) entry.bandwidthBps else prev.bandwidthBps,
                         audioUrl = entry.audioUrl.ifBlank { prev.audioUrl },
-                        audioMime = entry.audioMime.ifBlank { prev.audioMime }
+                        audioMime = entry.audioMime.ifBlank { prev.audioMime },
+                        category = entry.category.ifBlank { prev.category }
                     )
                 } else entry
             }
@@ -344,7 +346,7 @@ object DayGeckoEngine {
                     .thenByDescending { it.bandwidthBps }
                     .thenByDescending { it.sizeBytes }
                     .thenByDescending { it.detectedAt }
-            ).take(120)
+            ).take(250)
         }
     }
 

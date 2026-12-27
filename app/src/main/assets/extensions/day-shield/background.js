@@ -1,4 +1,4 @@
-// Day Shield & Deep Media Grabber v1.4.0 — Per-tab isolation + thumbnails + Rescan + Blob download bridge
+// Day Shield & Universal Media/File Grabber v1.5.0 — Videos + Audio + Files + Images + Blob download bridge
 // Made with love by Great Love Sovereign
 
 let port = null;
@@ -50,8 +50,10 @@ const BLOCKED_HOSTS = [
 ];
 
 const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|mp3|m4a|aac|ogg|oga|opus|wav|flac|m3u8|mpd)(\?|#|$)/i;
+const FILE_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|rtf|odt|ods|odp|epub|mobi|azw3?|zip|rar|7z|tar|gz|tgz|bz2|xz|apk|xapk|apks|aab|exe|msi|dmg|pkg|deb|rpm|iso|img|torrent|ovpn|conf|cfg|ini|json|xml|yaml|yml|sql|db)(\?|#|$)/i;
+const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|svg|avif|bmp|tiff?|heic)(\?|#|$)/i;
 const PLAYLIST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
-const JUNK_EXT_RE = /\.(ts|m4s|m4f|cmfv|cmfa|key|vtt|srt|ass|ssa|png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|json)(\?|#|$)/i;
+const JUNK_EXT_RE = /\.(ts|m4s|m4f|cmfv|cmfa|key|vtt|srt|ass|ssa|ico|css|js|woff2?|ttf)(\?|#|$)/i;
 const SEGMENT_PATH_RE = /\/(seg|segment|chunk|frag|fragment|media-\d+|video\d+\.ts|audio\d+\.ts)[-_]?\d*/i;
 const AD_PATH_RE = /(\/ads\/|\/adserver|\/pagead|\/popunder|\/doubleclick|\/track\?|\/pixel\?)/i;
 
@@ -115,10 +117,59 @@ function normalizeStreamUrl(rawUrl) {
   }
 }
 
-function isSegmentOrJunk(url, mime, sizeBytes) {
+function isFileMime(ctype) {
+  if (!ctype) return false;
+  return (
+    ctype === "application/pdf" ||
+    ctype === "application/zip" ||
+    ctype === "application/x-zip-compressed" ||
+    ctype === "application/x-rar-compressed" ||
+    ctype === "application/vnd.rar" ||
+    ctype === "application/x-7z-compressed" ||
+    ctype === "application/gzip" ||
+    ctype === "application/x-gzip" ||
+    ctype === "application/x-tar" ||
+    ctype === "application/x-bzip2" ||
+    ctype === "application/x-xz" ||
+    ctype === "application/vnd.android.package-archive" ||
+    ctype === "application/epub+zip" ||
+    ctype === "application/x-mobipocket-ebook" ||
+    ctype === "application/msword" ||
+    ctype === "application/rtf" ||
+    ctype === "application/x-bittorrent" ||
+    ctype === "application/x-openvpn-profile" ||
+    ctype === "application/x-wireguard-config" ||
+    ctype.startsWith("application/vnd.ms-") ||
+    ctype.startsWith("application/vnd.openxmlformats-") ||
+    ctype.startsWith("application/vnd.oasis.opendocument.") ||
+    ctype === "text/csv" ||
+    ctype === "text/markdown"
+  );
+}
+
+function classifyCategory(url, mime, explicitCategory) {
+  if (explicitCategory) return explicitCategory;
+  const m = (mime || "").toLowerCase();
+  if (m.startsWith("image/") || IMAGE_EXT_RE.test(url)) return "image";
+  if (m.startsWith("audio/") || /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac)(\?|#|$)/i.test(url)) return "audio";
+  if (PLAYLIST_RE.test(url) || m.includes("mpegurl") || m.includes("dash+xml") || m.startsWith("video/") || /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp)(\?|#|$)/i.test(url) || url.includes("/videoplayback")) return "video";
+  return "file";
+}
+
+function isSegmentOrJunk(url, mime, sizeBytes, category) {
   const m = (mime || "").toLowerCase();
   if (m === "video/mp2t" || m === "audio/mp2t" || m === "video/iso.segment" || m === "audio/iso.segment") {
     return true;
+  }
+  if (category === "file") {
+    // Only filter obviously broken empty files or CSS/JS bundles
+    if (/\.(css|js|woff2?|ttf|ico)(\?|#|$)/i.test(url)) return true;
+    return false;
+  }
+  if (category === "image") {
+    if (/favicon|sprite|pixel|1x1/i.test(url)) return true;
+    if (sizeBytes > 0 && sizeBytes < 20 * 1024 && !/\.svg(\?|#|$)/i.test(url)) return true;
+    return false;
   }
   const isPlaylist = PLAYLIST_RE.test(url) || m.includes("mpegurl") || m.includes("dash+xml");
   if (!isPlaylist) {
@@ -163,7 +214,7 @@ function deriveStreamInfo(url, mime, sizeBytes, explicitLabel) {
   return { mime: finalMime, size, label };
 }
 
-function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, tabId, thumbUrl) {
+function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, tabId, thumbUrl, explicitCategory) {
   if (!config.mediaGrabberEnabled || !rawUrl) return;
   if (!/^https?:\/\//i.test(rawUrl)) return;
   if (rawUrl.length > 16384) return;
@@ -171,7 +222,8 @@ function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, 
 
   const url = normalizeStreamUrl(rawUrl);
   const info = deriveStreamInfo(url, mime, sizeBytes, explicitLabel);
-  if (isSegmentOrJunk(url, info.mime, info.size)) return;
+  const category = classifyCategory(url, info.mime, explicitCategory);
+  if (isSegmentOrJunk(url, info.mime, info.size, category)) return;
 
   const tid = typeof tabId === "number" && tabId >= 0 ? tabId : -1;
   let seen = seenByTab.get(tid);
@@ -183,14 +235,14 @@ function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, 
   if (prev && (info.size <= prev.size || info.size < 0) && (!info.label || prev.label) && (!thumbUrl || prev.thumb)) {
     return;
   }
-  if (seen.size > 200) seen.clear();
+  if (seen.size > 400) seen.clear();
   seen.set(url, { size: info.size, label: info.label, thumb: thumbUrl || (prev && prev.thumb) || "" });
 
   const cached = reqHeadersCache.get(rawUrl) || reqHeadersCache.get(url) || {};
   const tMeta = tabMeta.get(tid) || {};
   const page = sourcePage || tMeta.url || cached.referer || "";
   const finalTitle = title || tMeta.title || "";
-  const finalThumb = thumbUrl || tMeta.thumb || "";
+  const finalThumb = thumbUrl || (category === "image" ? url : tMeta.thumb || "");
 
   safePost({
     type: "media",
@@ -199,7 +251,8 @@ function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, 
     size: info.size,
     page: page,
     title: finalTitle,
-    label: info.label,
+    label: info.label || (category === "file" ? "File" : category === "image" ? "Image" : ""),
+    category: category,
     thumb: finalThumb,
     tabId: tid,
     referer: cached.referer || page,
@@ -273,8 +326,8 @@ browser.webRequest.onBeforeSendHeaders.addListener(
     const url = details.url || "";
     const dtype = details.type || "";
     const interesting =
-      dtype === "media" || dtype === "xmlhttprequest" || dtype === "object" || dtype === "other" ||
-      MEDIA_EXT_RE.test(url) || url.includes("/videoplayback") || PLAYLIST_RE.test(url);
+      dtype === "media" || dtype === "xmlhttprequest" || dtype === "object" || dtype === "other" || dtype === "image" ||
+      MEDIA_EXT_RE.test(url) || FILE_EXT_RE.test(url) || url.includes("/videoplayback") || PLAYLIST_RE.test(url);
     if (!interesting) return;
     let referer = "", origin = "", cookie = "";
     for (const h of details.requestHeaders) {
@@ -309,16 +362,21 @@ browser.webRequest.onBeforeRequest.addListener(
 
     if (config.mediaGrabberEnabled) {
       if (url.includes("/videoplayback") || url.includes("googlevideo.com/")) {
-        reportMedia(url, "", -1, details.originUrl || details.documentUrl || "", "", "", details.tabId, "");
+        reportMedia(url, "", -1, details.originUrl || details.documentUrl || "", "", "", details.tabId, "", "video");
       } else if (PLAYLIST_RE.test(url) || MEDIA_EXT_RE.test(url)) {
         const m = url.match(MEDIA_EXT_RE);
         const ext = m ? m[1].toLowerCase() : "";
+        const isAud = ["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac"].includes(ext);
         const guessMime =
           ext === "m3u8" ? "application/vnd.apple.mpegurl" :
           ext === "mpd" ? "application/dash+xml" :
-          ["mp3", "m4a", "aac", "ogg", "oga", "wav", "flac"].includes(ext) ? `audio/${ext}` :
+          isAud ? `audio/${ext}` :
           `video/${ext || "mp4"}`;
-        reportMedia(url, guessMime, -1, details.originUrl || details.documentUrl || "", "", "", details.tabId, "");
+        reportMedia(url, guessMime, -1, details.originUrl || details.documentUrl || "", "", "", details.tabId, "", isAud ? "audio" : "video");
+      } else if (FILE_EXT_RE.test(url) && details.type !== "stylesheet" && details.type !== "script" && details.type !== "font") {
+        const fm = url.match(FILE_EXT_RE);
+        const ext = fm ? fm[1].toUpperCase() : "FILE";
+        reportMedia(url, "", -1, details.originUrl || details.documentUrl || "", "", `${ext} File`, details.tabId, "", "file");
       }
     }
     return {};
@@ -348,7 +406,7 @@ browser.webRequest.onHeadersReceived.addListener(
       }
     }
     const finalSize = crangeTotal > 0 ? crangeTotal : clen;
-    const isMediaMime =
+    const isStreamMime =
       ctype === "application/vnd.apple.mpegurl" ||
       ctype === "application/x-mpegurl" ||
       ctype === "application/dash+xml" ||
@@ -356,13 +414,26 @@ browser.webRequest.onHeadersReceived.addListener(
       ctype === "video/x-flv" ||
       ctype === "video/quicktime" ||
       (ctype.startsWith("video/") && ctype !== "video/mp2t" && ctype !== "video/iso.segment") ||
-      (ctype.startsWith("audio/") && ctype !== "audio/mp2t" && ctype !== "audio/iso.segment") ||
-      ((ctype === "application/octet-stream" || ctype === "binary/octet-stream") &&
-        (crangeTotal > 150 * 1024 || isAttachment) &&
-        MEDIA_EXT_RE.test(details.url || ""));
+      (ctype.startsWith("audio/") && ctype !== "audio/mp2t" && ctype !== "audio/iso.segment");
 
-    if (isMediaMime) {
-      reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", "", details.tabId, "");
+    const isFileMatch =
+      isAttachment ||
+      isFileMime(ctype) ||
+      ((ctype === "application/octet-stream" || ctype === "binary/octet-stream") &&
+        (crangeTotal > 100 * 1024 || FILE_EXT_RE.test(details.url || "") || MEDIA_EXT_RE.test(details.url || ""))) ||
+      (FILE_EXT_RE.test(details.url || "") && ctype !== "text/html" && ctype !== "text/css" && ctype !== "application/javascript");
+
+    const isImageMatch =
+      ctype.startsWith("image/") &&
+      ctype !== "image/x-icon" &&
+      (finalSize >= 25 * 1024 || ctype === "image/svg+xml" || isAttachment);
+
+    if (isStreamMime) {
+      reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", "", details.tabId, "", ctype.startsWith("audio/") ? "audio" : "video");
+    } else if (isFileMatch) {
+      reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", isAttachment ? "Attachment" : "", details.tabId, "", "file");
+    } else if (isImageMatch) {
+      reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", "Image", details.tabId, details.url, "image");
     }
   },
   { urls: ["http://*/*", "https://*/*"] },
@@ -404,7 +475,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       msg.title || "",
       msg.label || "",
       tid,
-      msg.thumb || ""
+      msg.thumb || "",
+      msg.category || ""
     );
   }
 });

@@ -72,6 +72,7 @@ data class DownloadTask(
     val audioMime: String = "",
     val statusNote: String = "",
     val autoExtractMp3: Boolean = false,
+    val allowHtml: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val progress: Float
@@ -136,6 +137,7 @@ object DownloadEngine {
                     audioUrl = o.optString("audioUrl"),
                     audioMime = o.optString("audioMime"),
                     autoExtractMp3 = o.optBoolean("autoExtractMp3", false),
+                    allowHtml = o.optBoolean("allowHtml", false),
                     createdAt = o.optLong("createdAt", System.currentTimeMillis())
                 )
             }
@@ -171,6 +173,7 @@ object DownloadEngine {
                     .put("audioUrl", t.audioUrl.take(2048))
                     .put("audioMime", t.audioMime)
                     .put("autoExtractMp3", t.autoExtractMp3)
+                    .put("allowHtml", t.allowHtml)
                     .put("createdAt", t.createdAt)
             )
         }
@@ -192,7 +195,8 @@ object DownloadEngine {
         thumbnailUrl: String = "",
         audioUrl: String = "",
         audioMime: String = "",
-        autoExtractMp3: Boolean = false
+        autoExtractMp3: Boolean = false,
+        allowHtml: Boolean = false
     ): String {
         appPrefsContext = context.applicationContext
         if (url.startsWith("data:", ignoreCase = true)) {
@@ -215,7 +219,8 @@ object DownloadEngine {
             thumbnailUrl = thumbnailUrl,
             audioUrl = audioUrl,
             audioMime = audioMime,
-            autoExtractMp3 = autoExtractMp3
+            autoExtractMp3 = autoExtractMp3,
+            allowHtml = allowHtml
         )
         _tasks.update { listOf(task) + it }
         persistHistory()
@@ -779,7 +784,7 @@ object DownloadEngine {
                 error("Server returned HTTP $code")
             }
             val ct = conn.contentType.orEmpty().lowercase(Locale.US)
-            if (ct.contains("text/html") && !isHtmlExpected(finalName, task.url, finalMime)) {
+            if (ct.contains("text/html") && !task.allowHtml && !isHtmlExpected(finalName, task.url, finalMime)) {
                 conn.disconnect()
                 error("Server returned an HTML page instead of file (expired link or login required)")
             }
@@ -799,7 +804,7 @@ object DownloadEngine {
             if (paused.get()) return@coroutineScope
 
             var outFile = single
-            var outName = finalName
+            var outName = ensureReasonableExtension(finalName, finalMime)
             var outMime = finalMime
             if (task.autoExtractMp3 && !finalName.endsWith(".mp3", true)) {
                 updateTask(task.id) { it.copy(statusNote = "Converting to MP3 with FFmpeg…", speedBytesPerSec = 0L) }
@@ -1244,12 +1249,28 @@ object DownloadEngine {
             "application/x-openvpn-profile" -> "ovpn"
             "application/x-wireguard-config" -> "conf"
             "application/vnd.android.package-archive" -> "apk"
+            "application/epub+zip" -> "epub"
+            "application/x-mobipocket-ebook" -> "mobi"
+            "application/x-bittorrent" -> "torrent"
+            "application/x-rar-compressed", "application/vnd.rar" -> "rar"
+            "application/x-7z-compressed" -> "7z"
+            "application/gzip", "application/x-gzip" -> "gz"
+            "application/x-tar" -> "tar"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+            "text/csv" -> "csv"
+            "text/markdown" -> "md"
             "application/json" -> "json"
             "text/plain" -> "txt"
             "text/html" -> "html"
             "image/svg+xml" -> "svg"
+            "image/webp" -> "webp"
+            "image/png" -> "png"
+            "image/jpeg" -> "jpg"
+            "image/gif" -> "gif"
             "application/pdf" -> "pdf"
-            "application/zip" -> "zip"
+            "application/zip", "application/x-zip-compressed" -> "zip"
             "audio/mpeg" -> "mp3"
             "audio/mp4" -> "m4a"
             "video/mp4" -> "mp4"

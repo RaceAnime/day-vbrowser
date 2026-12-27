@@ -1,4 +1,4 @@
-// Day Shield content script v1.4.0: cookie hider + thumbnails + blob/data download bridge + deep pre-play scanner
+// Day Shield content script v1.5.0: cookie hider + thumbnails + blob/data download bridge + video/file/image scanner
 (function () {
   if (window.__dayShieldLoaded__) {
     // Allow re-injection from Rescan to trigger a fresh scan immediately
@@ -77,12 +77,12 @@
     }
   }
 
-  function emitMedia(rawUrl, mime, label, size, thumbOverride) {
+  function emitMedia(rawUrl, mime, label, size, thumbOverride, categoryOverride) {
     if (!rawUrl || typeof rawUrl !== "string") return;
     const url = rawUrl.trim();
     if (!/^https?:\/\//i.test(url)) return;
     if (sentUrls.has(url)) return;
-    if (sentUrls.size > 400) sentUrls.clear();
+    if (sentUrls.size > 600) sentUrls.clear();
     sentUrls.add(url);
     try {
       browser.runtime.sendMessage({
@@ -91,11 +91,65 @@
         mime: mime || "",
         label: label || "",
         size: Number(size) || -1,
+        category: categoryOverride || "",
         page: location.href,
         title: cleanTitle(),
-        thumb: thumbOverride || findPageThumbnail()
+        thumb: thumbOverride || (categoryOverride === "image" ? url : findPageThumbnail())
       }).catch(() => {});
     } catch (_) {}
+  }
+
+  const FILE_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|rtf|odt|ods|odp|epub|mobi|azw3?|zip|rar|7z|tar|gz|tgz|bz2|xz|apk|xapk|apks|aab|exe|msi|dmg|pkg|deb|rpm|iso|img|torrent|ovpn|conf|cfg|ini|json|xml|yaml|yml|sql|db)(\?|#|$)/i;
+  const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|svg|avif|bmp|tiff?|heic)(\?|#|$)/i;
+
+  function fileLabelFromUrl(u, downloadAttr, text) {
+    const extM = (downloadAttr || u.split("?")[0].split("#")[0]).match(/\.([A-Za-z0-9]{2,5})$/);
+    const ext = extM ? extM[1].toUpperCase() : "";
+    if (downloadAttr) return ext ? `${ext} File (${downloadAttr.slice(0, 22)})` : downloadAttr.slice(0, 26);
+    if (ext) return `${ext} File`;
+    const cleanTxt = (text || "").trim().replace(/\s+/g, " ").slice(0, 24);
+    return cleanTxt || "Download File";
+  }
+
+  function scanFileLinksAndImages() {
+    // 1. Scan <a href> pointing to downloadable files OR carrying [download]
+    const anchors = document.querySelectorAll("a[href]");
+    let fileCount = 0;
+    for (const a of anchors) {
+      if (fileCount >= 80) break;
+      const rawHref = a.getAttribute("href") || "";
+      if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:")) continue;
+      let abs = "";
+      try { abs = new URL(rawHref, location.href).href; } catch (_) { continue; }
+      if (!/^https?:\/\//i.test(abs)) continue;
+      const hasDl = a.hasAttribute("download");
+      if (hasDl || FILE_EXT_RE.test(abs)) {
+        fileCount++;
+        const dlName = a.getAttribute("download") || "";
+        const lbl = fileLabelFromUrl(abs, dlName, a.textContent || "");
+        emitMedia(abs, "", lbl, -1, "", "file");
+      }
+    }
+
+    // 2. Scan notable <img> elements (skip tiny tracking pixels / UI icons)
+    const imgs = document.querySelectorAll("img[src], img[data-src]");
+    let imgCount = 0;
+    for (const img of imgs) {
+      if (imgCount >= 40) break;
+      const rawSrc = img.currentSrc || img.getAttribute("data-src") || img.getAttribute("src") || "";
+      if (!rawSrc || rawSrc.startsWith("data:")) continue;
+      let abs = "";
+      try { abs = new URL(rawSrc, location.href).href; } catch (_) { continue; }
+      if (!/^https?:\/\//i.test(abs)) continue;
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if ((w > 0 && w < 140) || (h > 0 && h < 140)) continue;
+      if (w === 0 && h === 0 && !IMAGE_EXT_RE.test(abs)) continue;
+      if (/favicon|sprite|emoji|pixel|tracking|analytics|1x1/i.test(abs)) continue;
+      imgCount++;
+      const dim = (w > 0 && h > 0) ? `${w}×${h} Image` : "Image";
+      emitMedia(abs, "image/*", dim, -1, abs, "image");
+    }
   }
 
   function unescapeJsonUrl(s) {
@@ -326,6 +380,7 @@
     try { scanMetaAndLdJson(); } catch (_) {}
     try { scanScripts(); } catch (_) {}
     try { scanPerformanceEntries(); } catch (_) {}
+    try { scanFileLinksAndImages(); } catch (_) {}
   }
 
   window.__dayShieldRescan__ = () => {
