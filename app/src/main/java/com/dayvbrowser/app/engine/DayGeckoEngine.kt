@@ -57,11 +57,14 @@ object DayGeckoEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val probedHlsUrls = mutableSetOf<String>()
+    private val blobFileNames = java.util.concurrent.ConcurrentHashMap<String, String>()
     private var runtime: GeckoRuntime? = null
     private var appContext: Context? = null
     private var shieldPort: WebExtension.Port? = null
     private var currentSettings: BrowserSettings = BrowserSettings()
     var onBlobDownloaded: ((String) -> Unit)? = null
+
+    fun popBlobName(url: String): String? = blobFileNames.remove(url)?.takeIf { it.isNotBlank() }
 
     private val _mediaList = MutableStateFlow<List<GrabbedMedia>>(emptyList())
     val mediaList: StateFlow<List<GrabbedMedia>> = _mediaList
@@ -251,14 +254,26 @@ object DayGeckoEngine {
                 _blockedSessionCount.update { it + 1L }
                 mainHandler.post { onTotalBlockedInc?.invoke() }
             }
+            "blob_meta" -> {
+                val u = json.optString("url")
+                val n = json.optString("name")
+                if (u.isNotBlank() && n.isNotBlank()) {
+                    if (blobFileNames.size > 60) blobFileNames.clear()
+                    blobFileNames[u] = n
+                }
+            }
             "blob_download" -> {
                 val ctx = appContext ?: return
                 val dataUrl = json.optString("dataUrl")
+                val sourceUrl = json.optString("url")
                 if (dataUrl.isNotBlank()) {
-                    val name = json.optString("name")
+                    val name = json.optString("name").ifBlank { blobFileNames.remove(sourceUrl).orEmpty() }
                     val mime = json.optString("mime")
-                    DownloadEngine.saveBase64Download(ctx, name, mime, dataUrl) { savedName ->
+                    val id = DownloadEngine.saveBase64Download(ctx, name, mime, dataUrl, sourceUrl = sourceUrl) { savedName ->
                         mainHandler.post { onBlobDownloaded?.invoke(savedName) }
+                    }
+                    if (id.isNotBlank() && name.isNotBlank()) {
+                        blobFileNames.remove(sourceUrl)
                     }
                 }
             }

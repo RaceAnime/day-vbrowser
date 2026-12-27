@@ -88,7 +88,19 @@ object DownloadEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = mutableMapOf<String, Job>()
     private val pauseFlags = mutableMapOf<String, AtomicBoolean>()
+    private val recentBlobUrls = mutableMapOf<String, Long>()
     private var appPrefsContext: Context? = null
+
+    fun claimBlobUrl(sourceUrl: String): Boolean {
+        if (sourceUrl.isBlank()) return true
+        val now = System.currentTimeMillis()
+        synchronized(recentBlobUrls) {
+            recentBlobUrls.entries.removeAll { now - it.value > 8_000L }
+            if (recentBlobUrls.containsKey(sourceUrl)) return false
+            recentBlobUrls[sourceUrl] = now
+            return true
+        }
+    }
     private var initialized = false
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
@@ -290,8 +302,12 @@ object DownloadEngine {
         fileName: String,
         mime: String,
         dataUrlOrBase64: String,
+        sourceUrl: String = "",
         onSaved: ((String) -> Unit)? = null
     ): String {
+        if (sourceUrl.isNotBlank() && !claimBlobUrl(sourceUrl)) {
+            return ""
+        }
         appPrefsContext = context.applicationContext
         val rawMime: String
         val b64: String
@@ -1203,10 +1219,14 @@ object DownloadEngine {
     }
 
     private fun saveToDownloads(context: Context, name: String, mime: String, writer: (OutputStream) -> Unit): Uri? {
+        val lower = name.lowercase(Locale.US)
+        val keepRawExt = listOf(".conf", ".ovpn", ".cfg", ".ini", ".yaml", ".yml", ".md", ".torrent", ".xapk", ".apks", ".aab", ".sql")
+            .any { lower.endsWith(it) }
+        val safeMime = if (keepRawExt) "application/octet-stream" else mime.ifBlank { "application/octet-stream" }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, mime.ifBlank { "application/octet-stream" })
+                put(MediaStore.Downloads.MIME_TYPE, safeMime)
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DayVBrowser")
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null

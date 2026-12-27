@@ -561,20 +561,45 @@ private fun DayVBrowserRoot(
                     DayGeckoEngine.installAddonFromUri(dlUrl)
                     return
                 }
-                if (dlUrl.startsWith("blob:", ignoreCase = true)) {
-                    // Handled seamlessly by Day Shield WebExtension FileReader bridge!
-                    return
-                }
                 val disp = response.headers.entries.firstOrNull { it.key.equals("Content-Disposition", true) }?.value
                 val parsedName = DownloadEngine.parseContentDispositionFileName(disp)
                 val mime = (response.headers.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value
                     ?: "application/octet-stream").substringBefore(';').trim()
                 val contentLength = response.headers.entries.firstOrNull { it.key.equals("Content-Length", true) }
                     ?.value?.toLongOrNull() ?: -1L
+                val referer = tabs.firstOrNull { it.id == tabId }?.url.orEmpty()
+
+                if (dlUrl.startsWith("blob:", ignoreCase = true)) {
+                    val blobHintName = DayGeckoEngine.popBlobName(dlUrl)
+                    val blobSuggested = blobHintName ?: parsedName ?: "download_${System.currentTimeMillis() % 100000}"
+                    val blobBody = response.body
+                    if (blobBody != null) {
+                        if (DownloadEngine.claimBlobUrl(dlUrl)) {
+                            DownloadEngine.enqueueFromStream(
+                                context = context,
+                                url = dlUrl,
+                                suggestedName = blobSuggested,
+                                mimeType = mime,
+                                bodyStream = blobBody,
+                                totalBytes = contentLength,
+                                referer = referer,
+                                settings = settings
+                            )
+                            Toast.makeText(context, "Saving $blobSuggested…", Toast.LENGTH_SHORT).show()
+                            showDownloads = true
+                        } else {
+                            runCatching { blobBody.close() }
+                        }
+                    } else {
+                        // CSP-proof WebExtension FileReader bridge will deliver bytes momentarily!
+                        Toast.makeText(context, "Saving $blobSuggested…", Toast.LENGTH_SHORT).show()
+                    }
+                    return
+                }
+
                 val suggested = parsedName
                     ?: dlUrl.substringBefore('?').substringBefore('#').substringAfterLast('/').takeIf { it.isNotBlank() && it.length <= 80 }
                     ?: "download.bin"
-                val referer = tabs.firstOrNull { it.id == tabId }?.url.orEmpty()
 
                 if (dlUrl.startsWith("data:", ignoreCase = true)) {
                     DownloadEngine.saveDataUriDownload(context, dlUrl, suggested, settings)

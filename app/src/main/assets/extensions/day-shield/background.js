@@ -457,9 +457,18 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     }
     return;
   }
+  if (msg.type === "blob_meta" && msg.url) {
+    safePost({
+      type: "blob_meta",
+      url: msg.url,
+      name: msg.name || ""
+    });
+    return;
+  }
   if (msg.type === "blob_download" && msg.dataUrl) {
     safePost({
       type: "blob_download",
+      url: msg.url || "",
       name: msg.name || "",
       mime: msg.mime || "",
       dataUrl: msg.dataUrl

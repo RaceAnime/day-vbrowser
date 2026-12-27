@@ -161,6 +161,110 @@
       .replace(/&amp;/g, "&");
   }
 
+  const sentBlobs = new Set();
+
+  function sendBlobOrDataFromIsolated(href, dlName) {
+    try {
+      if (!href || typeof href !== "string") return;
+      if (sentBlobs.has(href)) return;
+      if (sentBlobs.size > 100) sentBlobs.clear();
+      sentBlobs.add(href);
+
+      // Send filename hint synchronously FIRST so GeckoView onExternalResponse gets exact filename!
+      browser.runtime.sendMessage({
+        type: "blob_meta",
+        url: href,
+        name: dlName || ""
+      }).catch(() => {});
+
+      if (href.startsWith("data:")) {
+        if (href.length > 28 * 1024 * 1024) return;
+        browser.runtime.sendMessage({
+          type: "blob_download",
+          url: href,
+          name: dlName || "",
+          mime: "",
+          dataUrl: href
+        }).catch(() => {});
+        return;
+      }
+
+      if (href.startsWith("blob:")) {
+        fetch(href)
+          .then((r) => r.blob())
+          .then((b) => {
+            if (!b || b.size === 0 || b.size > 20 * 1024 * 1024) return;
+            const fr = new FileReader();
+            fr.onloadend = () => {
+              if (typeof fr.result === "string") {
+                browser.runtime.sendMessage({
+                  type: "blob_download",
+                  url: href,
+                  name: dlName || "",
+                  mime: b.type || "",
+                  dataUrl: fr.result
+                }).catch(() => {});
+              }
+            };
+            fr.readAsDataURL(b);
+          })
+          .catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  // CSP-proof blob/data download interceptor (works even on strict CSP sites like Proton VPN!)
+  function installCspProofBlobHook() {
+    document.addEventListener("click", (ev) => {
+      try {
+        const a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+        if (!a) return;
+        const href = a.getAttribute("href") || a.href || "";
+        const dl = a.getAttribute("download") || a.download || "";
+        if (href.startsWith("blob:") || (href.startsWith("data:") && dl)) {
+          sendBlobOrDataFromIsolated(href, dl);
+        }
+      } catch (_) {}
+    }, true);
+
+    try {
+      const wObj = window.wrappedJSObject;
+      if (wObj && wObj.HTMLAnchorElement && wObj.HTMLAnchorElement.prototype && typeof exportFunction === "function") {
+        if (!wObj.__dsAnchorHooked) {
+          wObj.__dsAnchorHooked = true;
+          const origClick = wObj.HTMLAnchorElement.prototype.click;
+          wObj.HTMLAnchorElement.prototype.click = exportFunction(function () {
+            try {
+              const href = String(this.getAttribute("href") || this.href || "");
+              const dl = String(this.getAttribute("download") || this.download || "");
+              if (href.startsWith("blob:") || (href.startsWith("data:") && dl)) {
+                sendBlobOrDataFromIsolated(href, dl);
+              }
+            } catch (_) {}
+            return origClick.call(this);
+          }, wObj);
+        }
+        // Delay revokeObjectURL by 5s so blob stays alive while Kotlin/GeckoView saves it
+        if (wObj.URL && typeof wObj.URL.revokeObjectURL === "function" && !wObj.__dsRevokeHooked) {
+          wObj.__dsRevokeHooked = true;
+          const origRevoke = wObj.URL.revokeObjectURL;
+          wObj.URL.revokeObjectURL = exportFunction(function (u) {
+            try {
+              const s = String(u || "");
+              setTimeout(() => {
+                try { origRevoke.call(wObj.URL, s); } catch (_) {}
+              }, 5000);
+              return;
+            } catch (_) {}
+            return origRevoke.call(wObj.URL, u);
+          }, wObj);
+        }
+      }
+    } catch (_) {}
+  }
+
+  installCspProofBlobHook();
+
   // Inject lightweight page-context fetch/XHR/blob-download hook to catch dynamic SPA playlists & blob: downloads!
   function injectNetworkHook() {
     try {
@@ -255,6 +359,7 @@
         const bd = ev.data.__dsBlobDownload;
         browser.runtime.sendMessage({
           type: "blob_download",
+          url: bd.url || "",
           name: bd.name || "",
           mime: bd.mime || "",
           dataUrl: bd.dataUrl
