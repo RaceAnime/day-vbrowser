@@ -4,7 +4,8 @@
   "version": "1.0.0",
   "description": "Dependable, Vivaldi-customizable, Brave-hardened desktop browser with built-in Day VPN Hub (WireGuard, OpenVPN, VPNGate, Proxy), Zero-Knowledge Passkey Sync, Encrypted Password Manager, Anti-Malware Shield, Universal Media Grabber, 16x Downloader, FFmpeg Studio, Private Vault, LAN QR Share, and Archive Extractor.",
   "main": "src/main/main.js",
-  "author": "Great Love Sovereign",
+  "author": "Great Love Sovereign <RaceAnime@users.noreply.github.com>",
+  "desktopName": "day-vbrowser-desktop.desktop",
   "license": "MIT",
   "homepage": "https://github.com/RaceAnime/day-vbrowser",
   "scripts": {
@@ -73,6 +74,8 @@
     },
     "linux": {
       "icon": "build/icon.png",
+      "maintainer": "Great Love Sovereign <RaceAnime@users.noreply.github.com>",
+      "syncDesktopName": true,
       "category": "Network;WebBrowser;",
       "artifactName": "${productName}-${version}-linux-x64.${ext}",
       "target": [
