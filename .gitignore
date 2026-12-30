@@ -4,6 +4,8 @@
 local.properties
 build/
 **/build/
+!desktop/build/
+!desktop/build/**
 *.jks
 *.keystore
 *.apk

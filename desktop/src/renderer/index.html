@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data: https: http:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data: https: http:;" />
+  <title>Day VBrowser</title>
+  <link rel="stylesheet" href="styles/main.css" />
+</head>
+<body class="tab-pos-top addr-pos-top side-pos-left density-normal" data-theme="cyber-cyan">
+  <div id="app" class="app-shell">
+    <!-- Top Chrome Region (Window controls + optional top tab bar + optional top address bar + bookmarks bar) -->
+    <header id="top-chrome" class="chrome-top">
+      <div id="titlebar" class="titlebar">
+        <div class="brand-badge" id="btn-home-menu" title="Day VBrowser — Click for Quick Commands (Ctrl+K)">
+          <img id="brand-icon" src="" alt="V" class="brand-icon" />
+          <span class="brand-name">Day VBrowser</span>
+        </div>
+        <div id="workspaces-bar" class="workspaces-bar"></div>
+        <div id="tab-strip-top" class="tab-strip horizontal-tabs"></div>
+        <div class="window-controls">
+          <button id="btn-new-private" class="win-btn" title="New Private Tab (Ctrl+Shift+N)">🕶</button>
+          <button id="btn-win-min" class="win-btn" title="Minimize">─</button>
+          <button id="btn-win-max" class="win-btn" title="Maximize">□</button>
+          <button id="btn-win-close" class="win-btn win-close" title="Close">✕</button>
+        </div>
+      </div>
+
+      <div id="navbar-top" class="navbar">
+        <div class="nav-group">
+          <button id="btn-back" class="icon-btn" title="Back (Alt+←)">←</button>
+          <button id="btn-forward" class="icon-btn" title="Forward (Alt+→)">→</button>
+          <button id="btn-reload" class="icon-btn" title="Reload (Ctrl+R)">↻</button>
+          <button id="btn-home" class="icon-btn" title="Home (New Tab)">⌂</button>
+        </div>
+
+        <div class="omnibox-wrap">
+          <button id="btn-security-pill" class="security-pill" title="Site Security & Day Shield">🔒</button>
+          <input id="omnibox" class="omnibox" type="text" spellcheck="false" autocomplete="off" placeholder="Search securely or enter address…  (Ctrl+K for Quick Commands)" />
+          <button id="btn-pw-fill" class="omni-chip hidden" title="Autofill saved password">🔑 <span id="pw-fill-count">0</span></button>
+          <button id="btn-split-toggle" class="omni-chip" title="Split View (Tile 2 tabs side by side)">◧</button>
+          <button id="btn-bookmark-star" class="omni-chip star-btn" title="Bookmark this page (Ctrl+D)">☆</button>
+        </div>
+
+        <div class="nav-group nav-actions">
+          <button id="btn-shield" class="tool-pill" title="Day Shield & Anti-Malware">
+            <span>🛡</span><span id="shield-badge" class="pill-count">0</span>
+          </button>
+          <button id="btn-vpn" class="tool-pill vpn-pill" title="Day VPN Hub">
+            <span class="vpn-dot" id="vpn-dot"></span><span id="vpn-label">VPN</span>
+          </button>
+          <button id="btn-grabber" class="tool-pill" title="Media & File Grabber">
+            <span>⬇</span><span id="grabber-badge" class="pill-count">0</span>
+          </button>
+          <button id="btn-downloads" class="icon-btn" title="Downloads (Ctrl+J)">📥<span id="dl-active-dot" class="mini-dot hidden"></span></button>
+          <button id="btn-passwords" class="icon-btn" title="Password Manager">🔐</button>
+          <button id="btn-sync" class="icon-btn" title="Sync Devices (Passkey / Account)">🔄</button>
+          <button id="btn-powertools" class="icon-btn" title="Power Tools (FFmpeg, Vault, QR Share, Archive)">🧰</button>
+          <button id="btn-cmd" class="icon-btn" title="Quick Commands (Ctrl+K)">⌘</button>
+          <button id="btn-settings" class="icon-btn" title="Settings & Customization">⚙</button>
+        </div>
+      </div>
+
+      <div id="bookmarks-bar" class="bookmarks-bar"></div>
+    </header>
+
+    <!-- Middle Workspace Area: Side Dock + Optional Vertical Tabs + Viewport + Optional Right Vertical Tabs -->
+    <main id="workspace-main" class="workspace-main">
+      <!-- Vivaldi-style collapsible Side Panel Dock -->
+      <aside id="side-dock" class="side-dock">
+        <button class="dock-btn" data-panel="bookmarks" title="Bookmarks">★</button>
+        <button class="dock-btn" data-panel="passwords" title="Passwords">🔐</button>
+        <button class="dock-btn" data-panel="downloads" title="Downloads">📥</button>
+        <button class="dock-btn" data-panel="grabber" title="Media Grabber">🎬</button>
+        <button class="dock-btn" data-panel="vpn" title="Day VPN Hub">🌐</button>
+        <button class="dock-btn" data-panel="shield" title="Security & Shield">🛡</button>
+        <button class="dock-btn" data-panel="sync" title="Cross-Device Sync">🔄</button>
+        <button class="dock-btn" data-panel="powertools" title="Power Tools">🧰</button>
+        <button class="dock-btn" data-panel="history" title="History">🕘</button>
+        <button class="dock-btn" data-panel="notes" title="Notes & Reading List">📝</button>
+        <button class="dock-btn" data-panel="extensions" title="Extensions">🧩</button>
+        <div class="dock-spacer"></div>
+        <button class="dock-btn" data-panel="settings" title="Customize & Settings">⚙</button>
+      </aside>
+
+      <aside id="side-panel" class="side-panel hidden">
+        <div class="side-panel-header">
+          <span id="side-panel-title">Panel</span>
+          <div class="side-panel-actions">
+            <button id="btn-side-expand" class="mini-btn" title="Open as full tab">↗</button>
+            <button id="btn-side-close" class="mini-btn" title="Close panel">✕</button>
+          </div>
+        </div>
+        <div id="side-panel-body" class="side-panel-body"></div>
+      </aside>
+
+      <aside id="tab-strip-vertical" class="tab-strip vertical-tabs hidden"></aside>
+
+      <!-- Live Browser Viewport (hosts internal day:// pages OR transparent slot for native WebContentsView) -->
+      <section id="viewport" class="viewport">
+        <div id="captured-backdrop" class="captured-backdrop hidden"></div>
+        <div id="internal-view" class="internal-view"></div>
+        <div id="warning-view" class="warning-view hidden"></div>
+        <div id="find-bar" class="find-bar hidden">
+          <input id="find-input" type="text" placeholder="Find in page…" />
+          <span id="find-count" class="muted small"></span>
+          <button id="btn-find-prev" class="mini-btn">▲</button>
+          <button id="btn-find-next" class="mini-btn">▼</button>
+          <button id="btn-find-close" class="mini-btn">✕</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Live Active Download Bar (with explicit "Open Webpage" button while downloading!) -->
+    <div id="download-bar" class="download-bar hidden"></div>
+
+    <!-- Bottom Chrome (optional bottom tab bar / bottom address bar / status bar) -->
+    <footer id="bottom-chrome" class="chrome-bottom">
+      <div id="navbar-bottom-slot"></div>
+      <div id="tab-strip-bottom" class="tab-strip horizontal-tabs hidden"></div>
+      <div id="status-bar" class="status-bar">
+        <span id="status-url" class="status-url">Ready · Day VBrowser Desktop</span>
+        <div class="status-right">
+          <span id="status-shield" class="status-chip">🛡 0 blocked</span>
+          <span id="status-vpn" class="status-chip">VPN: Off</span>
+          <span id="status-sync" class="status-chip">Sync: Idle</span>
+          <span id="status-zoom" class="status-chip">100%</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Password Save Prompt Banner -->
+  <div id="pw-prompt-banner" class="floating-banner hidden">
+    <div class="banner-body">
+      <strong>🔐 Save password for <span id="pw-prompt-site"></span>?</strong>
+      <span class="muted small" id="pw-prompt-user"></span>
+    </div>
+    <div class="banner-actions">
+      <button id="btn-pw-save-yes" class="btn primary sm">Save</button>
+      <button id="btn-pw-save-no" class="btn ghost sm">Never / Skip</button>
+    </div>
+  </div>
+
+  <!-- Command Palette / Bookmark Folder Popup / Media Player Modal / Toast -->
+  <div id="modal-overlay" class="modal-overlay hidden">
+    <div id="modal-card" class="modal-card"></div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="js/home.js"></script>
+  <script src="js/panels.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
